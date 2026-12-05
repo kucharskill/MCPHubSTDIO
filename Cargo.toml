@@ -1,0 +1,22 @@
+[package]
+name = "mcphub-stdio"
+version = "0.1.0"
+edition = "2024"
+description = "Local MCPHub launcher and stdio adapter"
+license = "MIT"
+repository = "https://github.com/kucharskill/MCPHubSTDIO"
+
+[dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }
+rmcp = { version = "3.12.1", default-features = false, features = ["base64", "client", "server", "transport-io", "transport-streamable-http-client-reqwest"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "macros", "process", "io-std", "io-util", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"

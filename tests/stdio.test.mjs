@@ -1,0 +1,269 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { randomUUID, createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { createServer as createSocket } from 'node:net';
+import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+
+const binary = resolve(process.env.HUB_BINARY ?? 'target/release/mcphub-stdio.exe');
+assert.ok(existsSync(binary), `Build the test executable first: ${binary}`);
+const modern = '2026-07-28';
+const legacy = '2025-11-25';
+const info = { name: 'test-client', version: '1.0.0' };
+const testRoot = resolve(process.env.HUB_TEST_ROOT ?? '.tmp/test');
+const env = { ...process.env, npm_config_cache: resolve(process.env.HUB_NPM_CACHE ?? '.tmp/npm') };
+
+async function profile() {
+  const dir = join(testRoot, randomUUID());
+  await mkdir(dir, { recursive: true });
+  return dir;
+}
+
+async function eventually(check, limit = 5000) {
+  const end = Date.now() + limit;
+  while (Date.now() < end) {
+    const result = await check();
+    if (result) return result;
+    await delay(50);
+  }
+  assert.fail('Timed out waiting for fixture state');
+}
+
+function client(dir, port, admin = false) {
+  const args = ['--profile-dir', dir, '--port', String(port)];
+  if (admin) args.push('--allow-admin');
+  const child = spawn(binary, args, { env, windowsHide: true });
+  const pending = new Map();
+  let sequence = 0;
+  let stderr = '';
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+  child.stdin.on('error', () => {});
+  createInterface({ input: child.stdout }).on('line', line => {
+    const response = JSON.parse(line);
+    pending.get(response.id)?.(response);
+  });
+  const send = (method, params, id) => {
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params, id }) + '\n');
+  };
+  let version = modern;
+  const request = (method, params = {}, limit = 15000) => {
+    const id = ++sequence;
+    return new Promise((ok, fail) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        fail(new Error(`No response to ${method}. ${stderr}`));
+      }, limit);
+      pending.set(id, response => {
+        clearTimeout(timer);
+        pending.delete(id);
+        if (response.error) fail(new Error(JSON.stringify(response.error)));
+        else ok(response.result);
+      });
+      if (version === modern) params = {
+        ...params,
+        _meta: {
+          'io.modelcontextprotocol/protocolVersion': modern,
+          'io.modelcontextprotocol/clientInfo': info,
+          'io.modelcontextprotocol/clientCapabilities': {},
+        },
+      };
+      send(method, params, id);
+    });
+  };
+  return {
+    request,
+    async open(protocol = modern) {
+      version = protocol;
+      if (protocol === modern) {
+        const reply = await request('server/discover');
+        assert.ok(reply.supportedVersions.includes(modern));
+      } else {
+        const reply = await request('initialize', { protocolVersion: legacy, capabilities: {}, clientInfo: info });
+        assert.equal(reply.protocolVersion, legacy);
+        send('notifications/initialized');
+      }
+    },
+    call(name, args = {}, limit) {
+      return request('tools/call', { name, arguments: args }, limit);
+    },
+    async close(verify = false) {
+      if (child.exitCode !== null) return;
+      child.stdin.end();
+      const timer = setTimeout(() => child.kill(), 3000);
+      try {
+        const [code] = await once(child, 'exit');
+        if (verify) assert.equal(code, 0, stderr);
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+  };
+}
+
+function listen(server) {
+  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
+}
+
+function catalogResponse(name) {
+  return { resultType: 'complete', tools: [{ name, inputSchema: { type: 'object' } }], ttlMs: 0, cacheScope: 'private' };
+}
+
+test('local discovery, last-known catalog during HTTP startup, and background refresh', async () => {
+  const dir = await profile();
+  let state = 'cold';
+  let catalogName = 'first';
+  let listRequests = 0;
+  let backendCalls = 0;
+  let releaseList;
+  const server = createServer(async (req, res) => {
+    const reply = (value, status = 200) => res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
+    if (req.url === '/readyz') return reply({ status: state === 'cold' ? 'not_ready' : 'ready' }, state === 'cold' ? 503 : 200);
+    if (req.url === '/api/servers') return reply({ success: true, data: [] });
+    if (req.method !== 'POST') return res.writeHead(405).end();
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const { id, method, params } = JSON.parse(Buffer.concat(chunks).toString());
+    if (method === 'server/discover') return reply({ jsonrpc: '2.0', id, result: {
+      resultType: 'complete', supportedVersions: [modern], serverInfo: { name: 'fixture-hub', version: '1' },
+      capabilities: { tools: {} }, ttlMs: 0, cacheScope: 'private',
+    } });
+    if (method === 'tools/list') {
+      listRequests++;
+      if (state === 'blocked') await new Promise(resolve => { releaseList = resolve; });
+      return reply({ jsonrpc: '2.0', id, result: catalogResponse(catalogName) });
+    }
+    if (method === 'tools/call') {
+      backendCalls++;
+      return reply({ jsonrpc: '2.0', id, result: {
+        resultType: 'complete',
+        content: [{ type: 'text', text: params.arguments.text }],
+        structuredContent: { echo: params.arguments.text },
+      } });
+    }
+    res.writeHead(202).end();
+  });
+  const port = await listen(server);
+  const c = client(dir, port);
+  let replacement;
+  try {
+    await c.open();
+    const { tools } = await c.request('tools/list');
+    assert.deepEqual(tools.map(tool => tool.name), ['get_tool_commands', 'call_tool']);
+    assert.equal(listRequests, 0);
+    const settings = join(dir, 'mcp_settings.json');
+    const cfg = JSON.parse(await readFile(settings, 'utf8'));
+    cfg.mcpServers.echo = { description: 'Echo fixture' };
+    await writeFile(settings, JSON.stringify(cfg));
+    assert.match((await c.request('tools/list')).tools[0].description, /echo \(Echo fixture\)/);
+    state = 'ready';
+    const original = await c.call('get_tool_commands', { server: 'echo' });
+    assert.equal(original.isError, false, JSON.stringify(original));
+    assert.equal(original.structuredContent.tools[0].tool, 'first');
+    assert.equal(listRequests, 1);
+    await c.close(true);
+
+    state = 'cold';
+    replacement = client(dir, port);
+    await replacement.open(legacy);
+    await replacement.request('ping');
+    const fallback = await replacement.call('get_tool_commands', { server: 'echo' }, 2500);
+    assert.equal(fallback.isError, false, JSON.stringify(fallback));
+    assert.equal(fallback.structuredContent.catalogSource, 'last_known');
+    assert.equal(fallback.structuredContent.tools[0].tool, 'first');
+    assert.equal(listRequests, 1);
+    state = 'blocked';
+    catalogName = 'second';
+    await eventually(() => releaseList);
+    releaseList();
+    state = 'ready';
+    const cacheDir = join(dir, 'catalog');
+    const cachedPath = join(cacheDir, (await readdir(cacheDir)).find(file => file.endsWith('.json')));
+    await eventually(async () => (await readFile(cachedPath, 'utf8')).includes('"second"'));
+    const forwarded = await replacement.call('call_tool', { server: 'echo', tool: 'second', arguments: { text: 'live' } });
+    assert.equal(forwarded.isError ?? false, false, JSON.stringify(forwarded));
+    assert.deepEqual(forwarded.structuredContent, { echo: 'live' });
+    assert.equal(backendCalls, 1);
+  } finally {
+    releaseList?.();
+    await replacement?.close();
+    await c.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+function hubPid(port) {
+  if (process.platform !== 'win32') throw new Error('The live fixture uses Windows process inspection');
+  const output = execFileSync('netstat.exe', ['-ano', '-p', 'tcp'], { encoding: 'utf8', windowsHide: true });
+  const pattern = new RegExp(`^\\s*TCP\\s+127\\.0\\.0\\.1:${port}\\s+\\S+\\s+LISTENING\\s+(\\d+)\\s*$`, 'm');
+  return Number(output.match(pattern)?.[1]) || null;
+}
+
+test('one real MCPHub survives the first client and administers a legacy stdio backend', {
+  skip: process.env.HUB_TEST_LIVE !== '1',
+  timeout: 240000,
+}, async () => {
+  const dir = await profile();
+  const reserved = createSocket();
+  const port = await listen(reserved);
+  await new Promise(resolve => reserved.close(resolve));
+  const a = client(dir, port, true);
+  const b = client(dir, port);
+  let pid;
+  try {
+    await Promise.all([a.open(), b.open(legacy)]);
+    assert.equal((await a.request('tools/list')).tools.length, 5);
+    assert.equal((await b.request('tools/list')).tools.length, 2);
+    await writeFile(join(dir, 'sources.json'), JSON.stringify({
+      fixture: { type: 'stdio', command: process.execPath, args: [fileURLToPath(new URL('./fixture.mjs', import.meta.url))] },
+    }));
+    const added = await a.call('add_mcp', { server: 'echo', source: 'local:fixture', description: 'Legacy echo' }, 150000);
+    assert.equal(added.isError, false, JSON.stringify(added));
+    assert.equal(added.structuredContent.liveTools, 1);
+    pid = await eventually(() => hubPid(port));
+    const settings = JSON.parse(await readFile(join(dir, 'mcp_settings.json'), 'utf8'));
+    const creds = JSON.parse(await readFile(join(dir, 'credentials.json'), 'utf8'));
+    assert.equal(settings.bearerKeys[0].tokenHash, createHash('sha256').update(creds.token).digest('hex'));
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/servers`)).status, 401);
+    await a.close(true);
+
+    const catalog = await b.call('get_tool_commands', { server: 'echo' });
+    assert.equal(catalog.isError, false, JSON.stringify(catalog));
+    const name = catalog.structuredContent.tools[0].tool;
+    const result = await b.call('call_tool', { server: 'echo', tool: name, arguments: { text: 'alive' } });
+    assert.equal(result.isError ?? false, false, JSON.stringify(result));
+    assert.deepEqual(result.structuredContent, { echo: 'alive' });
+    assert.equal(hubPid(port), pid);
+    const startupLog = await readFile(join(dir, 'hub.log'), 'utf8');
+    assert.equal([...startupLog.matchAll(/Server is running on port/g)].length, 1);
+
+    const admin = client(dir, port, true);
+    try {
+      await admin.open();
+      const refreshed = await admin.call('reload_mcp', { server: 'echo' }, 150000);
+      assert.equal(refreshed.isError, false, JSON.stringify(refreshed));
+      const removed = await admin.call('remove_mcp', { server: 'echo' });
+      assert.equal(removed.structuredContent.status, 'removed', JSON.stringify(removed));
+    } finally {
+      await admin.close();
+    }
+  } finally {
+    await a.close();
+    await b.close();
+    const currentPid = hubPid(port);
+    if (currentPid && (!pid || currentPid === pid)) {
+      const credentials = JSON.parse(await readFile(join(dir, 'credentials.json'), 'utf8'));
+      const owned = await fetch(`http://127.0.0.1:${port}/api/servers`, {
+        headers: { Authorization: `Bearer ${credentials.token}` }, signal: AbortSignal.timeout(2000),
+      }).catch(() => null);
+      if (owned?.ok) execFileSync('taskkill.exe', ['/pid', String(currentPid), '/t', '/f'], { windowsHide: true });
+    }
+  }
+});
