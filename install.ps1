@@ -18,8 +18,8 @@ try {
     if ($ReleaseDirectory) {
         Copy-Item -LiteralPath (Join-Path $ReleaseDirectory $name) -Destination $incoming
     } else {
-        $download = "https://github.com/kucharskill/MCPHubSTDIO/releases/latest/download/$name"
-        Invoke-WebRequest -UseBasicParsing -Uri $download -OutFile $incoming
+        $download = "https://github.com/kucharskill/MCPHubSTDIO/releases/latest/download/${name}?request=$id"
+        Invoke-WebRequest -UseBasicParsing -Uri $download -Headers @{ 'Cache-Control' = 'no-cache'; Pragma = 'no-cache' } -OutFile $incoming
     }
 
     Get-ChildItem -LiteralPath $InstallDir -Filter 'mcphub-stdio.old-*.exe' -File |

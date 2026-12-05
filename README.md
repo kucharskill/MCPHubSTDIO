@@ -6,7 +6,7 @@ Each Windows user gets a local profile. The first starter launches MCPHub throug
 
 ## Install
 
-Use Windows x64 and Node.js 22 or later with `npx` on PATH. Run in PowerShell:
+Install from PowerShell on Windows x64 with Node.js 22 or later and `npx` on PATH.
 
 ```powershell
 irm https://raw.githubusercontent.com/kucharskill/MCPHubSTDIO/main/install.ps1 | iex
@@ -14,7 +14,7 @@ irm https://raw.githubusercontent.com/kucharskill/MCPHubSTDIO/main/install.ps1 |
 
 Run the same command to update the starter. MCPHub resolves its latest npm version whenever the shared hub starts.
 
-For Codex, point one stdio MCP entry at the installed executable. Replace the username with yours:
+In Codex, point one stdio MCP entry at the installed executable under your Windows profile.
 
 ```toml
 [mcp_servers.mcphub]
