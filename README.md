@@ -19,18 +19,15 @@ In Codex, point one stdio MCP entry at the installed executable under your Windo
 ```toml
 [mcp_servers.mcphub]
 command = 'C:\Users\you\AppData\Local\Programs\MCPHubSTDIO\mcphub-stdio.exe'
-args = ['--allow-admin']
 tool_timeout_sec = 300
 ```
-
-In another stdio MCP client use the same command and arguments. Omit `--allow-admin` for clients that should only discover and call tools.
 
 ## Use
 
 - `get_tool_commands` shows the server directory with no arguments. Pass `server` to get that MCP's tool names, descriptions and schemas. Add an exact `tool` name to get a single schema.
 - `call_tool` takes the server name, exact tool name and its `arguments`. It returns the backend tool result.
-- `add_mcp` registers a server and checks its live tool catalog. Supply `server`, `description`, and a `source` such as `npm:@scope/package`, `uvx:package`, `https://example.com/mcp`, or `local:alias`.
-- `reload_mcp` reconnects a selected server and refreshes its catalog. `remove_mcp` removes its registration. Both accept `server`.
+- `add_mcp_as_integration` registers an MCP integration and checks its live tool catalog. Supply `server` as the integration name, along with `description` and a `source` such as `npm:@scope/package`, `uvx:package`, `https://example.com/mcp`, or `local:alias`.
+- `reload_integration` reconnects a selected integration and refreshes its catalog. `remove_integration` removes its registration. Both accept the integration name in `server`.
 
 The starter stores the last verified catalog for each server configuration. When a refresh takes more than 300 ms, it can return that snapshot as `catalogSource: last_known` and update it when MCPHub replies. Tool calls use the live hub. On first use, fetching an uncached catalog waits for the hub. Startup may also prompt MCPHub to populate its own missing backend catalogs.
 
@@ -48,7 +45,7 @@ To register an MCP with custom process arguments or credentials, define an alias
 }
 ```
 
-An agent allowed to add an npm or Python package can run its code as the current Windows user. Use repositories you trust and enable management only for clients you want to grant that access.
+Clients connected to the starter can add npm or Python packages and run their code as the current Windows user. Use packages you trust.
 
 ## Build
 

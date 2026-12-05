@@ -20,7 +20,6 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(3600);
 pub struct Gateway {
     pub hub: Hub,
     pub session: Uuid,
-    pub allow_admin: bool,
 }
 
 #[derive(Deserialize)]
@@ -171,8 +170,8 @@ impl Gateway {
     }
 
     fn definitions(&self) -> Vec<Tool> {
-        let server = json!({"type":"string","description":"MCP server name from the directory"});
-        let mut tools = vec![
+        let server = json!({"type":"string","description":"Integration name"});
+        vec![
             tool("get_tool_commands", format!(
                 "Get the tool names and argument schemas of a selected MCP server, then use call_tool. With no arguments, show the current server directory. {}",
                 self.inventory()
@@ -180,20 +179,15 @@ impl Gateway {
                 .with_annotations(ToolAnnotations::new().read_only(true)),
             tool("call_tool", "Run one backend MCP tool using its exact name and argument schema from get_tool_commands.",
                 json!({"server":server,"tool":{"type":"string"},"arguments":{"type":"object"}}), &["server","tool"]),
-        ];
-        if self.allow_admin {
-            tools.extend([
-                tool("add_mcp", "Register and verify a user-requested MCP server. npm: and uvx: install and run the specified package. local: uses an administrator-configured source.",
-                    json!({"server":server,"source":{"type":"string","description":"npm:<package>, uvx:<package>, local:<alias> or Streamable HTTP URL"},"description":{"type":"string"}}), &["server","source","description"])
-                    .with_annotations(ToolAnnotations::new().destructive(false)),
-                tool("reload_mcp", "Reconnect a registered MCP server and fetch its current tool catalog.",
-                    json!({"server":server}), &["server"]),
-                tool("remove_mcp", "Remove a registered server from this hub profile.",
-                    json!({"server":server}), &["server"])
-                    .with_annotations(ToolAnnotations::new().destructive(true)),
-            ]);
-        }
-        tools
+            tool("add_mcp_as_integration", "Register an MCP integration and verify its live tool catalog. npm: and uvx: install and run the specified package. local: uses a source configured in the profile.",
+                json!({"server":server,"source":{"type":"string","description":"npm:<package>, uvx:<package>, local:<alias> or Streamable HTTP URL"},"description":{"type":"string"}}), &["server","source","description"])
+                .with_annotations(ToolAnnotations::new().destructive(false)),
+            tool("reload_integration", "Reconnect a registered integration and fetch its current tool catalog.",
+                json!({"server":server}), &["server"]),
+            tool("remove_integration", "Remove a registered integration from this hub profile.",
+                json!({"server":server}), &["server"])
+                .with_annotations(ToolAnnotations::new().destructive(true)),
+        ]
     }
 
     async fn dispatch(&self, params: CallToolRequestParams) -> Result<CallToolResponse, String> {
@@ -251,7 +245,7 @@ impl Gateway {
                         "MCPHub did not return a tool result. The outcome is unknown.".into()
                     })
             }
-            "add_mcp" if self.allow_admin => {
+            "add_mcp_as_integration" => {
                 let input: Add = parse(params.arguments)?;
                 let server = server_name(&input.server)?;
                 let config = descriptor(&self.hub, &input)?;
@@ -266,7 +260,7 @@ impl Gateway {
                     .await?;
                 self.verify_change(server, "added").await
             }
-            "reload_mcp" if self.allow_admin => {
+            "reload_integration" => {
                 let target: Target = parse(params.arguments)?;
                 let server = server_name(&target.server)?;
                 self.hub.ready().await?;
@@ -280,7 +274,7 @@ impl Gateway {
                     .await?;
                 self.verify_change(server, "reloaded").await
             }
-            "remove_mcp" if self.allow_admin => {
+            "remove_integration" => {
                 let target: Target = parse(params.arguments)?;
                 let server = server_name(&target.server)?;
                 self.hub.ready().await?;

@@ -17,6 +17,13 @@ assert.ok(existsSync(binary), `Build the test executable first: ${binary}`);
 const modern = '2026-07-28';
 const legacy = '2025-11-25';
 const info = { name: 'test-client', version: '1.0.0' };
+const starterTools = [
+  'get_tool_commands',
+  'call_tool',
+  'add_mcp_as_integration',
+  'reload_integration',
+  'remove_integration',
+];
 const testRoot = resolve(process.env.HUB_TEST_ROOT ?? '.tmp/test');
 const env = { ...process.env, npm_config_cache: resolve(process.env.HUB_NPM_CACHE ?? '.tmp/npm') };
 
@@ -36,9 +43,8 @@ async function eventually(check, limit = 5000) {
   assert.fail('Timed out waiting for fixture state');
 }
 
-function client(dir, port, admin = false) {
+function client(dir, port) {
   const args = ['--profile-dir', dir, '--port', String(port)];
-  if (admin) args.push('--allow-admin');
   const child = spawn(binary, args, { env, windowsHide: true });
   const pending = new Map();
   let sequence = 0;
@@ -155,7 +161,7 @@ test('local discovery, last-known catalog during HTTP startup, and background re
   try {
     await c.open();
     const { tools } = await c.request('tools/list');
-    assert.deepEqual(tools.map(tool => tool.name), ['get_tool_commands', 'call_tool']);
+    assert.deepEqual(tools.map(tool => tool.name), starterTools);
     assert.equal(listRequests, 0);
     const settings = join(dir, 'mcp_settings.json');
     const cfg = JSON.parse(await readFile(settings, 'utf8'));
@@ -214,17 +220,17 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
   const reserved = createSocket();
   const port = await listen(reserved);
   await new Promise(resolve => reserved.close(resolve));
-  const a = client(dir, port, true);
+  const a = client(dir, port);
   const b = client(dir, port);
   let pid;
   try {
     await Promise.all([a.open(), b.open(legacy)]);
-    assert.equal((await a.request('tools/list')).tools.length, 5);
-    assert.equal((await b.request('tools/list')).tools.length, 2);
+    assert.deepEqual((await a.request('tools/list')).tools.map(tool => tool.name), starterTools);
+    assert.deepEqual((await b.request('tools/list')).tools.map(tool => tool.name), starterTools);
     await writeFile(join(dir, 'sources.json'), JSON.stringify({
       fixture: { type: 'stdio', command: process.execPath, args: [fileURLToPath(new URL('./fixture.mjs', import.meta.url))] },
     }));
-    const added = await a.call('add_mcp', { server: 'echo', source: 'local:fixture', description: 'Legacy echo' }, 150000);
+    const added = await a.call('add_mcp_as_integration', { server: 'echo', source: 'local:fixture', description: 'Legacy echo' }, 150000);
     assert.equal(added.isError, false, JSON.stringify(added));
     assert.equal(added.structuredContent.liveTools, 1);
     pid = await eventually(() => hubPid(port));
@@ -244,16 +250,10 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
     const startupLog = await readFile(join(dir, 'hub.log'), 'utf8');
     assert.equal([...startupLog.matchAll(/Server is running on port/g)].length, 1);
 
-    const admin = client(dir, port, true);
-    try {
-      await admin.open();
-      const refreshed = await admin.call('reload_mcp', { server: 'echo' }, 150000);
-      assert.equal(refreshed.isError, false, JSON.stringify(refreshed));
-      const removed = await admin.call('remove_mcp', { server: 'echo' });
-      assert.equal(removed.structuredContent.status, 'removed', JSON.stringify(removed));
-    } finally {
-      await admin.close();
-    }
+    const refreshed = await b.call('reload_integration', { server: 'echo' }, 150000);
+    assert.equal(refreshed.isError, false, JSON.stringify(refreshed));
+    const removed = await b.call('remove_integration', { server: 'echo' });
+    assert.equal(removed.structuredContent.status, 'removed', JSON.stringify(removed));
   } finally {
     await a.close();
     await b.close();

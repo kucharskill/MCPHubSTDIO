@@ -14,7 +14,6 @@ use uuid::Uuid;
 struct Options {
     profile_dir: Option<PathBuf>,
     port: Option<u16>,
-    allow_admin: bool,
     launch_hub: bool,
 }
 
@@ -24,7 +23,7 @@ fn options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => {
-                println!("Usage: mcphub-stdio [--profile-dir PATH] [--port PORT] [--allow-admin]");
+                println!("Usage: mcphub-stdio [--profile-dir PATH] [--port PORT]");
                 return Ok(None);
             }
             Some("--version" | "-V") => {
@@ -46,7 +45,6 @@ fn options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
                     .ok_or("--port requires a number between 1 and 65535")?;
                 options.port = Some(port);
             }
-            Some("--allow-admin") => options.allow_admin = true,
             Some("--launch-hub") => options.launch_hub = true,
             _ => return Err("Unknown argument. See --help.".into()),
         }
@@ -77,7 +75,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     Gateway {
         hub,
         session: Uuid::new_v4(),
-        allow_admin: options.allow_admin,
     }
     .serve(rmcp::transport::stdio())
     .await?
