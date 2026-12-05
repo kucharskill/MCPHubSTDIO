@@ -18,10 +18,8 @@ try {
     if ($ReleaseDirectory) {
         Copy-Item -LiteralPath (Join-Path $ReleaseDirectory $name) -Destination $incoming
     } else {
-        $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/kucharskill/MCPHubSTDIO/releases/latest' -Headers @{ 'User-Agent' = 'mcphub-stdio-installer' }
-        $assets = @($release.assets | Where-Object name -EQ $name)
-        if ($assets.Count -ne 1) { throw 'The latest release has no unique executable asset.' }
-        Invoke-WebRequest -UseBasicParsing -Uri $assets[0].browser_download_url -OutFile $incoming
+        $download = "https://github.com/kucharskill/MCPHubSTDIO/releases/latest/download/$name"
+        Invoke-WebRequest -UseBasicParsing -Uri $download -OutFile $incoming
     }
 
     Get-ChildItem -LiteralPath $InstallDir -Filter 'mcphub-stdio.old-*.exe' -File |
