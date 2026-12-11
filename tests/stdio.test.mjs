@@ -179,6 +179,7 @@ test('local discovery, last-known catalog during HTTP startup, and background re
     state = 'ready';
     const original = await c.call('get_tool_commands', { server: 'echo' });
     assert.equal(original.isError, false, JSON.stringify(original));
+    assert.deepEqual(original.content, []);
     assert.equal(original.structuredContent.tools[0].tool, 'first');
     assert.equal(listRequests, 1);
     await c.close(true);
@@ -250,6 +251,7 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
 
     const catalog = await b.call('get_tool_commands', { server: 'echo' });
     assert.equal(catalog.isError, false, JSON.stringify(catalog));
+    assert.deepEqual(JSON.parse(catalog.content[0].text), catalog.structuredContent);
     const name = catalog.structuredContent.tools[0].tool;
     const result = await b.call('call_tool', { server: 'echo', tool: name, arguments: { text: 'alive' } });
     assert.equal(result.isError ?? false, false, JSON.stringify(result));

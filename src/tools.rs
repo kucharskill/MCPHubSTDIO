@@ -192,7 +192,11 @@ impl Gateway {
         ]
     }
 
-    async fn dispatch(&self, params: CallToolRequestParams) -> Result<CallToolResponse, String> {
+    async fn dispatch(
+        &self,
+        params: CallToolRequestParams,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, String> {
         match params.name.as_ref() {
             "get_tool_commands" => {
                 if params.arguments.as_ref().is_none_or(JsonObject::is_empty) {
@@ -214,11 +218,20 @@ impl Gateway {
                     "tool":tool.name,"description":tool.description,"arguments":tool.input_schema,
                     "outputSchema":tool.output_schema,"annotations":tool.annotations
                 })).collect();
-                Ok(CallToolResponse::Complete(CallToolResult::structured(
-                    json!({
-                        "server":server,"callWith":"call_tool","catalogSource":catalog_source,"tools":commands
-                    }),
-                )))
+                let catalog = json!({
+                    "server":server,"callWith":"call_tool","catalogSource":catalog_source,"tools":commands
+                });
+                let result = if context
+                    .protocol_version()
+                    .is_some_and(|v| !v.has_initialize())
+                {
+                    let mut result = CallToolResult::success(vec![]);
+                    result.structured_content = Some(catalog);
+                    result
+                } else {
+                    CallToolResult::structured(catalog)
+                };
+                Ok(CallToolResponse::Complete(result))
             }
             "call_tool" => {
                 let invocation: Invocation = parse(params.arguments)?;
@@ -339,7 +352,7 @@ impl ServerHandler for Gateway {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let result = tokio::select! {
-            result = self.dispatch(params) => result,
+            result = self.dispatch(params, &context) => result,
             _ = context.ct.cancelled() => Err("Request cancelled by the client".into()),
         };
         Ok(result.unwrap_or_else(|error| {
