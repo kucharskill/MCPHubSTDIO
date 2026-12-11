@@ -138,44 +138,45 @@ fn tool(name: &'static str, desc: impl Into<String>, properties: Value, required
 }
 
 impl Gateway {
-    fn inventory(&self) -> String {
-        let Ok(servers) = self.hub.profile.servers() else {
+    fn inventory(&self, include_descriptions: bool) -> String {
+        let Ok(mut servers) = self.hub.profile.servers() else {
             return "The local server directory could not be read.".into();
         };
-        let servers: Vec<_> = servers
+        servers.retain(|_, server| server.enabled);
+        if servers.is_empty() {
+            return "No backend MCP servers are registered yet.".into();
+        }
+        if !include_descriptions {
+            let names = servers.into_keys().collect::<Vec<_>>().join(", ");
+            return format!("Available integrations: {names}.");
+        }
+
+        servers
             .into_iter()
-            .filter(|(_, s)| s.enabled)
-            .map(|(name, s)| {
-                let description: String = s
+            .enumerate()
+            .map(|(index, (name, server))| {
+                let entry = format!("{}. `{name}`", index + 1);
+                let description = server
                     .description
                     .unwrap_or_default()
                     .split_whitespace()
                     .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(240)
-                    .collect();
+                    .join(" ");
                 if description.is_empty() {
-                    name
+                    entry
                 } else {
-                    format!("{name} ({description})")
+                    format!("{entry}: {description}")
                 }
             })
-            .collect();
-        if servers.is_empty() {
-            "No backend MCP servers are registered yet.".into()
-        } else {
-            format!("Configured servers: {}.", servers.join(", "))
-        }
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
-    fn definitions(&self) -> Vec<Tool> {
+    fn definitions() -> Vec<Tool> {
         let server = json!({"type":"string","description":"Integration name"});
         vec![
-            tool("get_tool_commands", format!(
-                "Get the tool names and argument schemas of a selected MCP server, then use call_tool. With no arguments, show the current server directory. {}",
-                self.inventory()
-            ), json!({"server":server,"tool":{"type":"string","description":"Optional exact name to return just one tool schema"}}), &[])
+            tool("get_tool_commands", "Call get_tool_commands({}) to list integrations and their descriptions. Pass a server name to get its tools and argument schemas for call_tool.",
+                json!({"server":server,"tool":{"type":"string","description":"Optional exact name to return just one tool schema"}}), &[])
                 .with_annotations(ToolAnnotations::new().read_only(true)),
             tool("call_tool", "Run one backend MCP tool using its exact name and argument schema from get_tool_commands.",
                 json!({"server":server,"tool":{"type":"string"},"arguments":{"type":"object"}}), &["server","tool"]),
@@ -195,7 +196,7 @@ impl Gateway {
             "get_tool_commands" => {
                 if params.arguments.as_ref().is_none_or(JsonObject::is_empty) {
                     return Ok(CallToolResponse::Complete(CallToolResult::success(vec![
-                        ContentBlock::text(self.inventory()),
+                        ContentBlock::text(self.inventory(true)),
                     ])));
                 }
                 let target: Target = parse(params.arguments)?;
@@ -287,7 +288,7 @@ impl Gateway {
                     )
                     .await?;
                 Ok(CallToolResponse::Complete(CallToolResult::structured(
-                    json!({"server":server,"status":"removed","directory":self.inventory()}),
+                    json!({"server":server,"status":"removed","directory":self.inventory(true)}),
                 )))
             }
             _ => Err("Unknown or unavailable MCPHubSTDIO tool".into()),
@@ -307,7 +308,7 @@ impl Gateway {
         catalog::store(&self.hub, server, catalog)?;
         Ok(CallToolResponse::Complete(CallToolResult::structured(
             json!({
-                "server":server,"status":status,"liveTools":count,"directory":self.inventory()
+                "server":server,"status":status,"liveTools":count,"directory":self.inventory(true)
             }),
         )))
     }
@@ -318,8 +319,8 @@ impl ServerHandler for Gateway {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_protocol_version(ProtocolVersion::LATEST)
             .with_instructions(format!(
-                "Select a server using get_tool_commands, then invoke its tools with call_tool. {}",
-                self.inventory()
+                "Call get_tool_commands({{}}) to list all integrations and their descriptions. {}",
+                self.inventory(false)
             ))
     }
 
@@ -328,7 +329,7 @@ impl ServerHandler for Gateway {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(self.definitions()))
+        Ok(ListToolsResult::with_all_items(Self::definitions()))
     }
 
     async fn call_tool(

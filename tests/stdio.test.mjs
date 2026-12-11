@@ -160,14 +160,22 @@ test('local discovery, last-known catalog during HTTP startup, and background re
   let replacement;
   try {
     await c.open();
-    const { tools } = await c.request('tools/list');
-    assert.deepEqual(tools.map(tool => tool.name), starterTools);
-    assert.equal(listRequests, 0);
     const settings = join(dir, 'mcp_settings.json');
     const cfg = JSON.parse(await readFile(settings, 'utf8'));
+    cfg.mcpServers.disabled = { enabled: false, description: 'Hidden fixture' };
+    cfg.mcpServers.catalog_only = {};
     cfg.mcpServers.echo = { description: 'Echo fixture' };
     await writeFile(settings, JSON.stringify(cfg));
-    assert.match((await c.request('tools/list')).tools[0].description, /echo \(Echo fixture\)/);
+    const discovery = await c.request('server/discover');
+    assert.equal(discovery.instructions,
+      'Call get_tool_commands({}) to list all integrations and their descriptions. Available integrations: catalog_only, echo.');
+    const { tools } = await c.request('tools/list');
+    assert.deepEqual(tools.map(tool => tool.name), starterTools);
+    assert.match(tools[0].description, /^Call get_tool_commands\(\{\}\) to list integrations/);
+    assert.doesNotMatch(tools[0].description, /Echo fixture|catalog_only/);
+    const directory = await c.call('get_tool_commands');
+    assert.equal(directory.content[0].text, '1. `catalog_only`\n2. `echo`: Echo fixture');
+    assert.equal(listRequests, 0);
     state = 'ready';
     const original = await c.call('get_tool_commands', { server: 'echo' });
     assert.equal(original.isError, false, JSON.stringify(original));
