@@ -147,8 +147,9 @@ impl Gateway {
             return "No backend MCP servers are registered yet.".into();
         }
         if !include_descriptions {
+            let count = servers.len();
             let names = servers.into_keys().collect::<Vec<_>>().join(", ");
-            return format!("Available integrations: {names}.");
+            return format!("Available integrations ({count}), including: {names}.");
         }
 
         servers

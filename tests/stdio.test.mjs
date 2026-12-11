@@ -168,7 +168,7 @@ test('local discovery, last-known catalog during HTTP startup, and background re
     await writeFile(settings, JSON.stringify(cfg));
     const discovery = await c.request('server/discover');
     assert.equal(discovery.instructions,
-      'Call get_tool_commands({}) to list all integrations and their descriptions. Available integrations: catalog_only, echo.');
+      'Call get_tool_commands({}) to list all integrations and their descriptions. Available integrations (2), including: catalog_only, echo.');
     const { tools } = await c.request('tools/list');
     assert.deepEqual(tools.map(tool => tool.name), starterTools);
     assert.match(tools[0].description, /^Call get_tool_commands\(\{\}\) to list integrations/);
