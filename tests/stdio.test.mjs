@@ -118,7 +118,8 @@ function listen(server) {
 }
 
 function catalogResponse(name) {
-  return { resultType: 'complete', tools: [{ name, inputSchema: { type: 'object' } }], ttlMs: 0, cacheScope: 'private' };
+  const tools = [name, 'other'].map(name => ({ name, inputSchema: { type: 'object' } }));
+  return { resultType: 'complete', tools, ttlMs: 0, cacheScope: 'private' };
 }
 
 test('local discovery, last-known catalog during HTTP startup, and background refresh', async () => {
@@ -181,9 +182,10 @@ test('local discovery, last-known catalog during HTTP startup, and background re
     const original = await c.call('get_tool_commands', { server: 'echo' });
     assert.equal(original.isError, false, JSON.stringify(original));
     assert.equal(original.content.length, 1);
-    assert.match(original.content[0].text, /^Tools: 1\. Read response\.structuredContent\.tools/);
-    assert.doesNotMatch(original.content[0].text, /first/);
-    assert.equal(original.structuredContent.tools[0].tool, 'first');
+    assert.match(original.content[0].text, /^Tools \(2\): first, other\. Read response\.structuredContent\.tools/);
+    assert.match(original.content[0].text, /entry\.tool/);
+    assert.doesNotMatch(original.content[0].text, /"arguments"|"type"/);
+    assert.deepEqual(original.structuredContent.tools.map(t => t.tool), ['first', 'other']);
     assert.equal(listRequests, 1);
     await c.close(true);
 
@@ -247,6 +249,8 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
     const added = await a.call('add_mcp_as_integration', { server: 'echo', source: 'local:fixture', description: 'Legacy echo' }, 150000);
     assert.equal(added.isError, false, JSON.stringify(added));
     assert.equal(added.structuredContent.liveTools, 1);
+    const single = await a.call('get_tool_commands', { server: 'echo', tool: 'echo' });
+    assert.match(single.content[0].text, /^Tools \(1\): echo\./);
     pid = await eventually(() => hubPid(port));
     const settings = JSON.parse(await readFile(join(dir, 'mcp_settings.json'), 'utf8'));
     const creds = JSON.parse(await readFile(join(dir, 'credentials.json'), 'utf8'));
