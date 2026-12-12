@@ -226,12 +226,8 @@ impl Gateway {
                         return Err("That tool is absent from the returned catalog".into());
                     }
                 }
-                let commands: Vec<_> = tools.iter().map(|tool| json!({
-                    "tool":tool.name,"description":tool.description,"arguments":tool.input_schema,
-                    "outputSchema":tool.output_schema,"annotations":tool.annotations
-                })).collect();
                 let catalog = json!({
-                    "server":server,"callWith":"call_tool","catalogSource":catalog_source,"tools":commands
+                    "server":server,"callWith":"call_tool","catalogSource":catalog_source,"tools":tools
                 });
                 let result = if Self::modern(context) {
                     let names = tools.iter().map(|t| t.name.as_ref()).collect::<Vec<&str>>();
@@ -239,7 +235,7 @@ impl Gateway {
                         "No tools returned.".to_owned()
                     } else {
                         format!(
-                            "Tools ({}): {}. Read response.structuredContent.tools for descriptions and argument schemas. Use entry.tool as the exact tool name in call_tool.",
+                            "Tools ({}): {}. Read response.structuredContent.tools for descriptions and inputSchema. Pass entry.name as tool in call_tool.",
                             names.len(),
                             names.join(", ")
                         )

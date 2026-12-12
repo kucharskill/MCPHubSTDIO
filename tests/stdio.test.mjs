@@ -118,7 +118,11 @@ function listen(server) {
 }
 
 function catalogResponse(name) {
-  const tools = [name, 'other'].map(name => ({ name, inputSchema: { type: 'object' } }));
+  const tools = [name, 'other'].map(name => ({
+    name, title: 'Test tool', description: 'Fixture description',
+    inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
+    annotations: { readOnlyHint: true },
+  }));
   return { resultType: 'complete', tools, ttlMs: 0, cacheScope: 'private' };
 }
 
@@ -183,9 +187,9 @@ test('local discovery, last-known catalog during HTTP startup, and background re
     assert.equal(original.isError, false, JSON.stringify(original));
     assert.equal(original.content.length, 1);
     assert.match(original.content[0].text, /^Tools \(2\): first, other\. Read response\.structuredContent\.tools/);
-    assert.match(original.content[0].text, /entry\.tool/);
+    assert.match(original.content[0].text, /inputSchema.*entry\.name/);
     assert.doesNotMatch(original.content[0].text, /"arguments"|"type"/);
-    assert.deepEqual(original.structuredContent.tools.map(t => t.tool), ['first', 'other']);
+    assert.deepEqual(original.structuredContent.tools, catalogResponse('first').tools);
     assert.equal(listRequests, 1);
     await c.close(true);
 
@@ -198,7 +202,7 @@ test('local discovery, last-known catalog during HTTP startup, and background re
     assert.equal(fallback.isError, false, JSON.stringify(fallback));
     assert.equal(fallback.structuredContent.catalogSource, 'last_known');
     assert.deepEqual(JSON.parse(fallback.content[0].text), fallback.structuredContent);
-    assert.equal(fallback.structuredContent.tools[0].tool, 'first');
+    assert.deepEqual(fallback.structuredContent.tools, catalogResponse('first').tools);
     assert.equal(listRequests, 1);
     state = 'blocked';
     catalogName = 'second';
@@ -251,6 +255,8 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
     assert.equal(added.structuredContent.liveTools, 1);
     const single = await a.call('get_tool_commands', { server: 'echo', tool: 'echo' });
     assert.match(single.content[0].text, /^Tools \(1\): echo\./);
+    assert.deepEqual(single.structuredContent.tools.map(t => t.name), ['echo']);
+    assert.deepEqual(single.structuredContent.tools[0].inputSchema.required, ['text']);
     pid = await eventually(() => hubPid(port));
     const settings = JSON.parse(await readFile(join(dir, 'mcp_settings.json'), 'utf8'));
     const creds = JSON.parse(await readFile(join(dir, 'credentials.json'), 'utf8'));
@@ -261,7 +267,7 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
     const catalog = await b.call('get_tool_commands', { server: 'echo' });
     assert.equal(catalog.isError, false, JSON.stringify(catalog));
     assert.deepEqual(JSON.parse(catalog.content[0].text), catalog.structuredContent);
-    const name = catalog.structuredContent.tools[0].tool;
+    const name = catalog.structuredContent.tools[0].name;
     const result = await b.call('call_tool', { server: 'echo', tool: name, arguments: { text: 'alive' } });
     assert.equal(result.isError ?? false, false, JSON.stringify(result));
     assert.deepEqual(result.structuredContent, { echo: 'alive' });
