@@ -173,10 +173,22 @@ impl Gateway {
             .join("\n")
     }
 
-    fn definitions() -> Vec<Tool> {
+    fn modern(context: &RequestContext<RoleServer>) -> bool {
+        context
+            .protocol_version()
+            .is_some_and(|v| !v.has_initialize())
+    }
+
+    fn definitions(context: &RequestContext<RoleServer>) -> Vec<Tool> {
         let server = json!({"type":"string","description":"Integration name"});
+        let mut description = String::from(
+            "Call get_tool_commands({}) to list integrations and their descriptions. Pass a server name to get its tools and argument schemas for call_tool.",
+        );
+        if Self::modern(context) {
+            description.push_str(" Read tool schemas from response.structuredContent.tools.");
+        }
         vec![
-            tool("get_tool_commands", "Call get_tool_commands({}) to list integrations and their descriptions. Pass a server name to get its tools and argument schemas for call_tool.",
+            tool("get_tool_commands", description,
                 json!({"server":server,"tool":{"type":"string","description":"Optional exact name to return just one tool schema"}}), &[])
                 .with_annotations(ToolAnnotations::new().read_only(true)),
             tool("call_tool", "Run one backend MCP tool using its exact name and argument schema from get_tool_commands.",
@@ -221,11 +233,11 @@ impl Gateway {
                 let catalog = json!({
                     "server":server,"callWith":"call_tool","catalogSource":catalog_source,"tools":commands
                 });
-                let result = if context
-                    .protocol_version()
-                    .is_some_and(|v| !v.has_initialize())
-                {
-                    let mut result = CallToolResult::success(vec![]);
+                let result = if Self::modern(context) {
+                    let mut result = CallToolResult::success(vec![ContentBlock::text(format!(
+                        "Tools: {}. Read response.structuredContent.tools for names, descriptions and argument schemas.",
+                        commands.len()
+                    ))]);
                     result.structured_content = Some(catalog);
                     result
                 } else {
@@ -341,9 +353,9 @@ impl ServerHandler for Gateway {
     async fn list_tools(
         &self,
         _: Option<PaginatedRequestParams>,
-        _: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(Self::definitions()))
+        Ok(ListToolsResult::with_all_items(Self::definitions(&context)))
     }
 
     async fn call_tool(
