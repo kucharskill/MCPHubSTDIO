@@ -34,8 +34,7 @@ struct Target {
 struct Query {
     prefix: Option<String>,
     tool: Option<String>,
-    #[serde(default)]
-    with_arguments: bool,
+    with_arguments: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -203,39 +202,6 @@ impl Gateway {
         )
     }
 
-    fn cached_list(&self, with_arguments: bool) -> Result<CallToolResponse, String> {
-        let mut lines = Vec::new();
-        let mut count = 0;
-        for (prefix, config) in self.hub.profile.servers().map_err(|e| e.to_string())? {
-            let key = crate::profile::catalog_key(&prefix, config).map_err(|e| e.to_string())?;
-            match catalog::snapshot(&self.hub, &key) {
-                None => lines.push(format!(
-                    "`{prefix}` (refresh required: `get_tools({{\"prefix\":\"{prefix}\"}})`)"
-                )),
-                Some(tools) if tools.is_empty() => {
-                    lines.push(format!("`{prefix}` (empty catalog)"))
-                }
-                Some(tools) => {
-                    count += tools.len();
-                    for t in tools {
-                        let mut line = summary(
-                            &format!("{prefix}.{}", t.name),
-                            t.description.as_deref().unwrap_or_default(),
-                        );
-                        if with_arguments {
-                            line.push_str(&format!(" {}", json!(t.input_schema)));
-                        }
-                        lines.push(line);
-                    }
-                }
-            }
-        }
-        Ok(text(format!(
-            "Last known tools ({count})\n{}",
-            numbered(lines)
-        )))
-    }
-
     fn modern(context: &RequestContext<RoleServer>) -> bool {
         context
             .protocol_version()
@@ -245,14 +211,24 @@ impl Gateway {
     fn definitions(context: &RequestContext<RoleServer>) -> Vec<Tool> {
         let server = json!({"type":"string","description":"Integration name"});
         let mut description = String::from(
-            "List last known tools and descriptions from cache. Optional prefix loads one integration. Set withArguments for schemas or pass tool (prefix.name) for one complete definition.",
+            "With no arguments, list integration prefixes and descriptions. Pass prefix to list one integration's tools or tool (prefix.name) for one complete definition.",
         );
         if Self::modern(context) {
             description.push_str(" For targeted schemas read response.structuredContent.tools.");
         }
+        let mut discovery = tool("get_tools", description, json!({
+            "prefix":server,
+            "tool":{"type":"string"},
+            "withArguments":{"type":"boolean","description":"Only with prefix. Include input schemas for that integration."}
+        }), &[]).with_annotations(ToolAnnotations::new().read_only(true));
+        let schema = Arc::make_mut(&mut discovery.input_schema);
+        schema.insert(
+            "dependentRequired".into(),
+            json!({"withArguments":["prefix"]}),
+        );
+        schema.insert("not".into(), json!({"required":["prefix","tool"]}));
         vec![
-            tool("get_tools", description,json!({"prefix":server,"tool":{"type":"string"},"withArguments":{"type":"boolean","default":false}}),&[])
-                .with_annotations(ToolAnnotations::new().read_only(true)),
+            discovery,
             tool("call","Run a tool by its full name (prefix.name) with arguments from get_tools.",json!({"tool":{"type":"string"},"arguments":{"type":"object"}}),&["tool"]),
             tool("add_mcp_as_integration", "Register an MCP integration and verify its live tool catalog. npm: and uvx: install and run the specified package. local: uses a source configured in the profile.",
                 json!({"server":server,"source":{"type":"string","description":"npm:<package>, uvx:<package>, local:<alias> or Streamable HTTP URL"},"description":{"type":"string"}}), &["server","source","description"])
@@ -272,9 +248,17 @@ impl Gateway {
     ) -> Result<CallToolResponse, String> {
         match params.name.as_ref() {
             "get_tools" => {
+                if params.arguments.as_ref().is_none_or(JsonObject::is_empty) {
+                    return Ok(text(self.inventory(true)));
+                }
                 let query: Query = parse(params.arguments)?;
                 let (prefix, exact) = match (query.prefix.as_deref(), query.tool.as_deref()) {
-                    (None, None) => return self.cached_list(query.with_arguments),
+                    (None, _) if query.with_arguments.is_some() => {
+                        return Err("withArguments requires prefix".into());
+                    }
+                    (None, None) => {
+                        return Err("Provide a prefix or tool, or omit all arguments".into());
+                    }
                     (Some(p), None) => (server_name(p)?, None),
                     (None, Some(name)) => {
                         let (p, t) = split_name(name)?;
@@ -293,7 +277,7 @@ impl Gateway {
                 for t in &mut tools {
                     t.name = format!("{prefix}.{}", t.name).into();
                 }
-                if exact.is_none() && !query.with_arguments {
+                if exact.is_none() && !query.with_arguments.unwrap_or(false) {
                     let lines = tools
                         .iter()
                         .map(|t| summary(&t.name, t.description.as_deref().unwrap_or_default()))

@@ -179,7 +179,7 @@ impl Profile {
     }
 }
 
-pub fn catalog_key(server: &str, mut config: Value) -> io::Result<String> {
+fn catalog_key(server: &str, mut config: Value) -> io::Result<String> {
     if let Some(options) = config.get_mut("options").and_then(Value::as_object_mut) {
         options.remove("timeout");
         options.remove("maxTotalTimeout");
@@ -193,4 +193,23 @@ pub fn catalog_key(server: &str, mut config: Value) -> io::Result<String> {
     hash.update([0]);
     hash.update(serde_json::to_vec(&config)?);
     Ok(format!("{:x}", hash.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_timeout_changes_preserve_the_catalog() {
+        let key = |config| catalog_key("echo", config).unwrap();
+        let base = key(json!({"command":"echo"}));
+        assert_eq!(
+            base,
+            key(json!({"command":"echo","options":{"timeout":1500,"maxTotalTimeout":5000}}))
+        );
+        assert_ne!(base, key(json!({"command":"changed"})));
+        assert_ne!(
+            base,
+            key(json!({"command":"echo","options":{"startOnDemand":true}}))
+        );
+    }
 }

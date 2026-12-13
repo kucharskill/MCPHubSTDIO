@@ -192,12 +192,17 @@ test('local discovery, background refresh and bounded catalog retries', async ()
       'Use get_tools with a prefix to list its tools.\nAvailable integration prefixes (2)\n[02] `catalog_only`\n[01] `echo`');
     const { tools } = await c.request('tools/list');
     assert.deepEqual(tools.map(tool => tool.name), starterTools);
-    assert.match(tools[0].description, /^List last known tools/);
+    assert.match(tools[0].description, /^With no arguments, list integration prefixes/);
     assert.doesNotMatch(tools[0].description, /Echo fixture|catalog_only/);
     assert.match(tools[0].description, /response\.structuredContent\.tools/);
     const directory = await c.call('get_tools');
-    assert.match(directory.content[0].text, /\[02\] .catalog_only. \(refresh required: .*get_tools.*\n\[01\] .echo. \(refresh required:/);
-    assert.doesNotMatch(directory.content[0].text, /disabled/);
+    assert.equal(directory.content[0].text, 'Available integration prefixes (2)\n[02] `catalog_only`\n[01] `echo`: Echo fixture');
+    assert.deepEqual(tools[0].inputSchema.dependentRequired.withArguments, ['prefix']);
+    for (const args of [{withArguments:true}, {withArguments:false}, {tool:'echo.first',withArguments:true}]) {
+      const invalid = await c.call('get_tools', args);
+      assert.equal(invalid.isError, true);
+      assert.match(invalid.content[0].text, /withArguments requires prefix/);
+    }
     assert.equal(listRequests, 0);
     state = 'ready';
     const original = await c.call('get_tools', { prefix: 'echo', withArguments: true });
@@ -208,16 +213,7 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     assert.doesNotMatch(original.content[0].text, /"arguments"|"type"/);
     assert.deepEqual(original.structuredContent.tools, catalogResponse('first').tools.map(t => ({ ...t, name: 'echo.' + t.name })));
     assert.equal(listRequests, 1);
-    cfg.mcpServers.echo.options = {timeout: 1500, maxTotalTimeout: 5000};
-    await writeFile(settings, JSON.stringify(cfg));
-    const cached = (await c.call('get_tools')).content[0].text;
-    assert.match(cached, /\[03\] .catalog_only. \(refresh required: .*\n\[02\] .echo.first.: Fixture description\n\[01\] .echo.other./);
-    assert.doesNotMatch(cached, /inputSchema|required":/);
-    cfg.mcpServers.echo.command = 'changed';
-    await writeFile(settings, JSON.stringify(cfg));
-    assert.doesNotMatch((await c.call('get_tools')).content[0].text, /echo.first/);
-    delete cfg.mcpServers.echo.command;
-    await writeFile(settings, JSON.stringify(cfg));
+    assert.deepEqual(await c.call('get_tools'), directory);
     assert.equal(listRequests, 1);
     await c.close(true);
 
