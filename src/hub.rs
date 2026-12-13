@@ -17,6 +17,15 @@ use tokio::{
     time::{Instant, sleep},
 };
 
+// MCPHub uses Node timers, which take positive signed 32-bit milliseconds.
+pub fn timeout_ms(name: &str, default: u32) -> u32 {
+    env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|ms| (1..=i32::MAX as u32).contains(ms))
+        .unwrap_or(default)
+}
+
 const STARTUP: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_millis(250);
 
@@ -165,6 +174,10 @@ impl Hub {
             .env("USE_DB", "false")
             .env("STARTUP_CONNECT_CONCURRENCY", "1")
             .env("DISABLE_WEB", "true")
+            .env(
+                "DEFAULT_REQUEST_TIMEOUT",
+                timeout_ms("DEFAULT_REQUEST_TIMEOUT", 7_200_000).to_string(),
+            )
             .env_remove("BASE_PATH");
         self.log_process(&mut command).map_err(|e| e.to_string())?;
         detached(&mut command);

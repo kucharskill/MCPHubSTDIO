@@ -9,6 +9,9 @@ const tool = {
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);
   if (id === undefined) continue;
+  if (method === 'tools/call' && params?.arguments?.text === 'slow') {
+    await new Promise(resolve => setTimeout(resolve, 5000));
+  }
   const responses = {
     initialize: {
       protocolVersion: '2025-11-25',

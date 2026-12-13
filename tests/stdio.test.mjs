@@ -43,9 +43,9 @@ async function eventually(check, limit = 5000) {
   assert.fail('Timed out waiting for fixture state');
 }
 
-function client(dir, port) {
+function client(dir, port, overrides = {}) {
   const args = ['--profile-dir', dir, '--port', String(port)];
-  const child = spawn(binary, args, { env, windowsHide: true });
+  const child = spawn(binary, args, { env: { ...env, ...overrides }, windowsHide: true });
   const pending = new Map();
   let sequence = 0;
   let stderr = '';
@@ -164,6 +164,7 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     }
     if (method === 'tools/call') {
       backendCalls++;
+      if (params.arguments.text === 'slow') await delay(800);
       return reply({ jsonrpc: '2.0', id, result: {
         resultType: 'complete',
         content: [{ type: 'text', text: params.arguments.text }],
@@ -206,7 +207,7 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     await c.close(true);
 
     state = 'cold';
-    replacement = client(dir, port);
+    replacement = client(dir, port, { MCPHUB_STDIO_REPLY_TIMEOUT_MS: '300' });
     await replacement.open(legacy);
     assert.doesNotMatch((await replacement.request('tools/list')).tools[0].description, /structuredContent/);
     await replacement.request('ping');
@@ -267,6 +268,11 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     assert.deepEqual(empty.structuredContent.tools, []);
     assert.equal(listRequests, 1);
     assert.equal(backendCalls, 1);
+
+    const slow = await replacement.call('call_tool', { server: 'echo', tool: 'second', arguments: { text: 'slow' } });
+    assert.equal(slow.isError, true);
+    assert.match(slow.content[0].text, /timed out.*unknown/);
+    assert.equal(backendCalls, 2);
   } finally {
     releaseList?.();
     await replacement?.close();
@@ -291,8 +297,9 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
   const reserved = createSocket();
   const port = await listen(reserved);
   await new Promise(resolve => reserved.close(resolve));
-  const a = client(dir, port);
-  const b = client(dir, port);
+  const limits = { DEFAULT_REQUEST_TIMEOUT: '3000' };
+  const a = client(dir, port, limits);
+  const b = client(dir, port, limits);
   let pid;
   try {
     await Promise.all([a.open(), b.open(legacy)]);
@@ -322,6 +329,9 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
     const result = await b.call('call_tool', { server: 'echo', tool: name, arguments: { text: 'alive' } });
     assert.equal(result.isError ?? false, false, JSON.stringify(result));
     assert.deepEqual(result.structuredContent, { echo: 'alive' });
+    const expired = await b.call('call_tool', { server: 'echo', tool: name, arguments: { text: 'slow' } });
+    assert.equal(expired.isError, true);
+    assert.match(expired.content[0].text, /REQUEST_TIMEOUT|Request timed out/i);
     assert.equal(hubPid(port), pid);
     const startupLog = await readFile(join(dir, 'hub.log'), 'utf8');
     assert.equal([...startupLog.matchAll(/Server is running on port/g)].length, 1);

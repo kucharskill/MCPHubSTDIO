@@ -15,7 +15,9 @@ use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
 use uuid::Uuid;
 
-const REPLY_TIMEOUT: Duration = Duration::from_secs(3600);
+fn reply_timeout() -> Duration {
+    Duration::from_millis(crate::hub::timeout_ms("MCPHUB_STDIO_REPLY_TIMEOUT_MS", 7_400_000).into())
+}
 
 pub struct Gateway {
     pub hub: Hub,
@@ -266,7 +268,7 @@ impl Gateway {
                     .with_arguments(invocation.arguments);
                 request.input_responses = params.input_responses;
                 request.request_state = params.request_state;
-                timeout(REPLY_TIMEOUT, client.peer().call_tool_once(request))
+                timeout(reply_timeout(), client.peer().call_tool_once(request))
                     .await
                     .map_err(|_| {
                         "Backend tool response timed out. The outcome is unknown.".to_owned()

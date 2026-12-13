@@ -19,8 +19,14 @@ In Codex, point one stdio MCP entry at the installed executable under your Windo
 ```toml
 [mcp_servers.mcphub]
 command = 'C:\Users\you\AppData\Local\Programs\MCPHubSTDIO\mcphub-stdio.exe'
-tool_timeout_sec = 300
+tool_timeout_sec = 7500
 ```
+
+## Tool timeouts
+
+The starter waits up to 7,400 seconds for a tool reply. When it starts MCPHub, it sets a default of 7,200 seconds per backend request. Set the client timeout higher than both to allow time for startup.
+
+To override these defaults, set values from 1 to 2,147,483,647 in whole milliseconds in the starter's environment. `MCPHUB_STDIO_REPLY_TIMEOUT_MS` applies to each new starter. `DEFAULT_REQUEST_TIMEOUT` takes effect when the shared hub next starts. An integration's `options.timeout` overrides the hub default. Idle shutdown and the starter's 120-second catalog timeout are separate.
 
 ## Use
 
