@@ -31,8 +31,8 @@ To override these defaults, set values from 1 to 2,147,483,647 in whole millisec
 ## Use
 
 - `get_tools({})` lists enabled integration prefixes and descriptions from the local profile.
-- `get_tools({"prefix":"echo"})` lists tool names and descriptions for one integration. Only this form accepts `withArguments`. Set it to `true` to include input schemas.
-- `get_tools({"tool":"echo.repeat"})` returns the full definition of one tool.
+- `get_tools({"prefix":"echo"})` lists tool names and descriptions. Use `get_tools({"prefix":["echo","notes"]})` for several integrations.
+- `get_tools({"tools":["echo.repeat","notes.search"]})` returns the selected definitions with input schemas in request order. Use a one-element array for a single tool.
 - `call({"tool":"echo.repeat","arguments":{"text":"hello"}})` runs the selected tool. Replace `echo.repeat` with a name returned by `get_tools`. For recognized argument errors, the starter includes the cached input schema if available.
 - `add_mcp_as_integration` registers an MCP integration and checks its live tool catalog. Supply `server` as the integration name, along with `description` and a `source` such as `npm:@scope/package`, `uvx:package`, `https://example.com/mcp`, or `local:alias`.
 - `reload_integration` reconnects a selected integration and refreshes its catalog. `remove_integration` removes its registration. Both accept the integration name in `server`.

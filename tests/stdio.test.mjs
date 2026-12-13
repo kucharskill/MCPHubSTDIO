@@ -197,15 +197,18 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     assert.match(tools[0].description, /response\.structuredContent\.tools/);
     const directory = await c.call('get_tools');
     assert.equal(directory.content[0].text, 'Available integration prefixes (2)\n[02] `catalog_only`\n[01] `echo`: Echo fixture');
-    assert.deepEqual(tools[0].inputSchema.dependentRequired.withArguments, ['prefix']);
-    for (const args of [{withArguments:true}, {withArguments:false}, {tool:'echo.first',withArguments:true}]) {
+    assert.deepEqual(Object.keys(tools[0].inputSchema.properties).sort(), ['prefix','tools']);
+    for (const args of [
+      {prefix:'echo',withArguments:true}, {tool:'echo.first'}, {prefix:[]}, {tools:[]},
+      {prefix:'echo',tools:['echo.first']}, {tools:['echo.first','broken']}, {tools:'echo.first'},
+      {prefix:['echo','disabled']},
+    ]) {
       const invalid = await c.call('get_tools', args);
-      assert.equal(invalid.isError, true);
-      assert.match(invalid.content[0].text, /withArguments requires prefix/);
+      assert.equal(invalid.isError, true, JSON.stringify(args));
     }
     assert.equal(listRequests, 0);
     state = 'ready';
-    const original = await c.call('get_tools', { prefix: 'echo', withArguments: true });
+    const original = await c.call('get_tools', { tools: ['echo.first', 'echo.other'] });
     assert.equal(original.isError, false, JSON.stringify(original));
     assert.equal(original.content.length, 1);
     assert.match(original.content[0].text, /^Tools \(2\): echo.first, echo.other\. Read response\.structuredContent\.tools/);
@@ -222,7 +225,7 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     await replacement.open(legacy);
     assert.doesNotMatch((await replacement.request('tools/list')).tools[0].description, /structuredContent/);
     await replacement.request('ping');
-    const fallback = await replacement.call('get_tools', { prefix: 'echo', withArguments: true }, 2500);
+    const fallback = await replacement.call('get_tools', { tools: ['echo.first', 'echo.other'] }, 2500);
     assert.equal(fallback.isError, false, JSON.stringify(fallback));
     assert.equal(fallback.structuredContent.catalogSource, 'last_known');
     assert.deepEqual(JSON.parse(fallback.content[0].text), fallback.structuredContent);
@@ -246,7 +249,7 @@ test('local discovery, background refresh and bounded catalog retries', async ()
       emptyStatus = status;
       remainingEmpty = emptyCount;
       listRequests = 0;
-      return replacement.call('get_tools', { prefix: 'catalog_only', withArguments: true });
+      return replacement.call('get_tools', { prefix: 'catalog_only' });
     }
     const auth = await lookup('oauth_required');
     assert.equal(auth.isError, true);
@@ -269,14 +272,14 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     assert.ok(Date.now() - started >= 3900);
 
     const ready = await lookup('disconnected', 2);
-    assert.equal(ready.structuredContent.tools.length, 2);
+    assert.match(ready.content[0].text, /^Tools \(2,/);
     assert.equal(listRequests, 3);
     const cachedAuth = await lookup('oauth_required');
     assert.equal(cachedAuth.isError, true);
     assert.match(cachedAuth.content[0].text, /Ask the user to sign in/);
     assert.equal(listRequests, 1);
     const empty = await lookup('connected');
-    assert.deepEqual(empty.structuredContent.tools, []);
+    assert.match(empty.content[0].text, /^Tools \(0,/);
     assert.equal(listRequests, 1);
     assert.equal(backendCalls, 1);
 
@@ -292,6 +295,21 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     const brief = await replacement.call('get_tools', {prefix:'echo'});
     assert.match(brief.content[0].text, /echo.second/);
     assert.doesNotMatch(brief.content[0].text, /inputSchema/);
+    listRequests = 0;
+    const multi = await replacement.call('get_tools', {prefix:['echo','catalog_only']});
+    assert.match(multi.content[0].text, /echo.second[\s\S]*catalog_only.second/);
+    assert.doesNotMatch(multi.content[0].text, /inputSchema/);
+    assert.equal(multi.structuredContent, undefined);
+    assert.equal(listRequests, 2);
+    listRequests = 0;
+    const names = ['echo.other','catalog_only.second','echo.second'];
+    const selected = await replacement.call('get_tools', {tools:names});
+    assert.deepEqual(selected.structuredContent.tools.map(t=>t.name), names);
+    assert.deepEqual(JSON.parse(selected.content[0].text), selected.structuredContent);
+    assert.equal(listRequests, 2);
+    const missing = await replacement.call('get_tools', {tools:['echo.unknown']});
+    assert.equal(missing.isError, true);
+    assert.match(missing.content[0].text, /echo.unknown/);
   } finally {
     releaseList?.();
     await replacement?.close();
@@ -330,7 +348,7 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
     const added = await a.call('add_mcp_as_integration', { server: 'echo', source: 'local:fixture', description: 'Legacy echo' }, 150000);
     assert.equal(added.isError, false, JSON.stringify(added));
     assert.equal(added.structuredContent.liveTools, 1);
-    const single = await a.call('get_tools', { tool: 'echo.echo' });
+    const single = await a.call('get_tools', { tools: ['echo.echo'] });
     assert.match(single.content[0].text, /^Tools \(1\): echo\.echo\./);
     assert.deepEqual(single.structuredContent.tools.map(t => t.name), ['echo.echo']);
     assert.deepEqual(single.structuredContent.tools[0].inputSchema.required, ['text']);
@@ -341,7 +359,7 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
     assert.equal((await fetch(`http://127.0.0.1:${port}/api/servers`)).status, 401);
     await a.close(true);
 
-    const catalog = await b.call('get_tools', { prefix: 'echo', withArguments: true });
+    const catalog = await b.call('get_tools', { tools: ['echo.echo'] });
     assert.equal(catalog.isError, false, JSON.stringify(catalog));
     assert.deepEqual(JSON.parse(catalog.content[0].text), catalog.structuredContent);
     const name = catalog.structuredContent.tools[0].name;

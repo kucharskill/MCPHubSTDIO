@@ -30,11 +30,17 @@ struct Target {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Query {
-    prefix: Option<String>,
-    tool: Option<String>,
-    with_arguments: Option<bool>,
+#[serde(rename_all = "lowercase")]
+enum Query {
+    Prefix(Prefixes),
+    Tools(Vec<String>),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Prefixes {
+    One(String),
+    Many(Vec<String>),
 }
 
 #[derive(Deserialize)]
@@ -211,22 +217,24 @@ impl Gateway {
     fn definitions(context: &RequestContext<RoleServer>) -> Vec<Tool> {
         let server = json!({"type":"string","description":"Integration name"});
         let mut description = String::from(
-            "With no arguments, list integration prefixes and descriptions. Pass prefix to list one integration's tools or tool (prefix.name) for one complete definition.",
+            "With no arguments, list integration prefixes and descriptions. Pass prefix (one name or an array) for tool names and descriptions. Pass tools (an array of prefix.name strings) for selected definitions across integrations. Request only the schemas you need.",
         );
         if Self::modern(context) {
             description.push_str(" For targeted schemas read response.structuredContent.tools.");
         }
-        let mut discovery = tool("get_tools", description, json!({
-            "prefix":server,
-            "tool":{"type":"string"},
-            "withArguments":{"type":"boolean","description":"Only with prefix. Include input schemas for that integration."}
-        }), &[]).with_annotations(ToolAnnotations::new().read_only(true));
-        let schema = Arc::make_mut(&mut discovery.input_schema);
-        schema.insert(
-            "dependentRequired".into(),
-            json!({"withArguments":["prefix"]}),
-        );
-        schema.insert("not".into(), json!({"required":["prefix","tool"]}));
+        let names = json!({"type":"array","minItems":1,"items":{"type":"string","minLength":1}});
+        let mut discovery = tool(
+            "get_tools",
+            description,
+            json!({
+                "prefix":{"anyOf":[server,names]},
+                "tools":names
+            }),
+            &[],
+        )
+        .with_annotations(ToolAnnotations::new().read_only(true));
+        Arc::make_mut(&mut discovery.input_schema)
+            .insert("not".into(), json!({"required":["prefix","tools"]}));
         vec![
             discovery,
             tool("call","Run a tool by its full name (prefix.name) with arguments from get_tools.",json!({"tool":{"type":"string"},"arguments":{"type":"object"}}),&["tool"]),
@@ -241,6 +249,103 @@ impl Gateway {
         ]
     }
 
+    async fn discover(
+        &self,
+        query: Query,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, String> {
+        let (prefixes, requested) = match query {
+            Query::Prefix(Prefixes::One(p)) => (vec![p], vec![]),
+            Query::Prefix(Prefixes::Many(ps)) => (ps, vec![]),
+            Query::Tools(names) => {
+                let mut ps = Vec::new();
+                for name in &names {
+                    let (prefix, _) = split_name(name)?;
+                    if !ps.iter().any(|p| p == prefix) {
+                        ps.push(prefix.to_owned());
+                    }
+                }
+                (ps, names)
+            }
+        };
+        if prefixes.is_empty() {
+            return Err("Provide at least one prefix or tool name".into());
+        }
+        let mut pending = tokio::task::JoinSet::new();
+        let mut catalogs = std::collections::BTreeMap::new();
+        let enabled = self.hub.profile.servers().map_err(|e| e.to_string())?;
+        for prefix in &prefixes {
+            if !enabled.contains_key(server_name(prefix)?) {
+                return Err(format!("Missing or disabled integration: {prefix}"));
+            }
+            if catalogs.insert(prefix.clone(), Vec::new()).is_some() {
+                return Err("Duplicate prefix".into());
+            }
+        }
+        for prefix in catalogs.keys().cloned() {
+            let hub = self.hub.clone();
+            let session = self.session;
+            pending.spawn(async move {
+                let result = catalog::get(hub, session, prefix.clone()).await;
+                (prefix, result)
+            });
+        }
+        let mut sources = serde_json::Map::new();
+        while let Some(done) = pending.join_next().await {
+            let (prefix, result) = done.map_err(|_| "Catalog lookup stopped")?;
+            let (mut entries, source) = result.map_err(|e| format!("{prefix}: {e}"))?;
+            for t in &mut entries {
+                t.name = format!("{prefix}.{}", t.name).into();
+            }
+            sources.insert(prefix.clone(), json!(source));
+            catalogs.insert(prefix, entries);
+        }
+        let source = if prefixes.len() == 1 {
+            sources.remove(&prefixes[0]).unwrap()
+        } else {
+            Value::Object(sources)
+        };
+        if requested.is_empty() {
+            let lines: Vec<_> = prefixes
+                .iter()
+                .flat_map(|p| &catalogs[p])
+                .map(|t| summary(&t.name, t.description.as_deref().unwrap_or_default()))
+                .collect();
+            return Ok(text(format!(
+                "Tools ({}, {})\n{}",
+                lines.len(),
+                source
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| source.to_string()),
+                numbered(lines)
+            )));
+        }
+        let mut tools = Vec::new();
+        for name in requested {
+            let (prefix, _) = split_name(&name)?;
+            let t = catalogs[prefix]
+                .iter()
+                .find(|t| t.name == name)
+                .ok_or_else(|| format!("{name} is absent from the returned catalog"))?;
+            tools.push(t);
+        }
+        let catalog = json!({"callWith":"call","catalogSource":source,"tools":tools});
+        let result = if Self::modern(context) {
+            let names = tools.iter().map(|t| t.name.as_ref()).collect::<Vec<&str>>();
+            let summary = format!(
+                "Tools ({}): {}. Read response.structuredContent.tools for descriptions and inputSchema. Pass entry.name as tool in call.",
+                names.len(),
+                names.join(", ")
+            );
+            let mut result = CallToolResult::success(vec![ContentBlock::text(summary)]);
+            result.structured_content = Some(catalog);
+            result
+        } else {
+            CallToolResult::structured(catalog)
+        };
+        Ok(CallToolResponse::Complete(result))
+    }
     async fn dispatch(
         &self,
         params: CallToolRequestParams,
@@ -251,63 +356,7 @@ impl Gateway {
                 if params.arguments.as_ref().is_none_or(JsonObject::is_empty) {
                     return Ok(text(self.inventory(true)));
                 }
-                let query: Query = parse(params.arguments)?;
-                let (prefix, exact) = match (query.prefix.as_deref(), query.tool.as_deref()) {
-                    (None, _) if query.with_arguments.is_some() => {
-                        return Err("withArguments requires prefix".into());
-                    }
-                    (None, None) => {
-                        return Err("Provide a prefix or tool, or omit all arguments".into());
-                    }
-                    (Some(p), None) => (server_name(p)?, None),
-                    (None, Some(name)) => {
-                        let (p, t) = split_name(name)?;
-                        (p, Some(t))
-                    }
-                    _ => return Err("Specify either prefix or tool".into()),
-                };
-                let (mut tools, source) =
-                    catalog::get(self.hub.clone(), self.session, prefix.into()).await?;
-                if let Some(name) = exact {
-                    tools.retain(|t| t.name == name);
-                    if tools.is_empty() {
-                        return Err("That tool is absent from the returned catalog".into());
-                    }
-                }
-                for t in &mut tools {
-                    t.name = format!("{prefix}.{}", t.name).into();
-                }
-                if exact.is_none() && !query.with_arguments.unwrap_or(false) {
-                    let lines = tools
-                        .iter()
-                        .map(|t| summary(&t.name, t.description.as_deref().unwrap_or_default()))
-                        .collect();
-                    return Ok(text(format!(
-                        "Tools ({}, {source})\n{}",
-                        tools.len(),
-                        numbered(lines)
-                    )));
-                }
-                let catalog =
-                    json!({"prefix":prefix,"callWith":"call","catalogSource":source,"tools":tools});
-                let result = if Self::modern(context) {
-                    let names = tools.iter().map(|t| t.name.as_ref()).collect::<Vec<&str>>();
-                    let summary = if names.is_empty() {
-                        "No tools returned.".to_owned()
-                    } else {
-                        format!(
-                            "Tools ({}): {}. Read response.structuredContent.tools for descriptions and inputSchema. Pass entry.name as tool in call.",
-                            names.len(),
-                            names.join(", ")
-                        )
-                    };
-                    let mut result = CallToolResult::success(vec![ContentBlock::text(summary)]);
-                    result.structured_content = Some(catalog);
-                    result
-                } else {
-                    CallToolResult::structured(catalog)
-                };
-                Ok(CallToolResponse::Complete(result))
+                self.discover(parse(params.arguments)?, context).await
             }
             "call" => {
                 let invocation: Invocation = parse(params.arguments)?;
