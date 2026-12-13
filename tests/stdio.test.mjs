@@ -189,10 +189,11 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     await writeFile(settings, JSON.stringify(cfg));
     const discovery = await c.request('server/discover');
     assert.equal(discovery.instructions,
-      'Use get_tools with a prefix to list its tools.\nAvailable integration prefixes (2)\n[02] `catalog_only`\n[01] `echo`');
+      'get_tools({}) result at startup (prefixes only)\nAvailable integration prefixes (2)\n[02] `catalog_only`\n[01] `echo`');
     const { tools } = await c.request('tools/list');
     assert.deepEqual(tools.map(tool => tool.name), starterTools);
-    assert.match(tools[0].description, /^With no arguments, list integration prefixes/);
+    assert.match(tools[0].description, /^Pass known prefixes directly/);
+    assert.match(tools[0].description, /Skip get_tools\(\{\}\) unless/);
     assert.doesNotMatch(tools[0].description, /Echo fixture|catalog_only/);
     assert.match(tools[0].description, /response\.structuredContent\.tools/);
     const directory = await c.call('get_tools');

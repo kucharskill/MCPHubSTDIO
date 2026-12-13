@@ -217,7 +217,7 @@ impl Gateway {
     fn definitions(context: &RequestContext<RoleServer>) -> Vec<Tool> {
         let server = json!({"type":"string","description":"Integration name"});
         let mut description = String::from(
-            "With no arguments, list integration prefixes and descriptions. Pass prefix (one name or an array) for tool names and descriptions. Pass tools (an array of prefix.name strings) for selected definitions across integrations. Request only the schemas you need.",
+            "Pass known prefixes directly in prefix (string or array) to list tool names and descriptions. Skip get_tools({}) unless you need integration descriptions or an updated list. Pass tools (array of prefix.name strings) for just the schemas you need.",
         );
         if Self::modern(context) {
             description.push_str(" For targeted schemas read response.structuredContent.tools.");
@@ -486,7 +486,7 @@ impl ServerHandler for Gateway {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_protocol_version(ProtocolVersion::LATEST)
             .with_instructions(format!(
-                "Use get_tools with a prefix to list its tools.\n{}",
+                "get_tools({{}}) result at startup (prefixes only)\n{}",
                 self.inventory(false)
             ))
     }
