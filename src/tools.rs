@@ -486,7 +486,8 @@ impl ServerHandler for Gateway {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_protocol_version(ProtocolVersion::LATEST)
             .with_instructions(format!(
-                "get_tools({{}}) result at startup (prefixes only)\n{}",
+                "get_tools({{}}) result at startup (prefixes only, {:.0})\n{}",
+                jiff::Timestamp::now(),
                 self.inventory(false)
             ))
     }

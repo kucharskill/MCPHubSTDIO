@@ -187,9 +187,13 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     cfg.mcpServers.catalog_only = {};
     cfg.mcpServers.echo = { description: 'Echo fixture' };
     await writeFile(settings, JSON.stringify(cfg));
+    const before = Date.now();
     const discovery = await c.request('server/discover');
-    assert.equal(discovery.instructions,
-      'get_tools({}) result at startup (prefixes only)\nAvailable integration prefixes (2)\n[02] `catalog_only`\n[01] `echo`');
+    const [header, ...inventory] = discovery.instructions.split('\n');
+    const stamp = header.match(/^get_tools\(\{\}\) result at startup \(prefixes only, (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)\)$/);
+    assert.ok(stamp, header);
+    assert.ok(Date.parse(stamp[1]) >= before - 1000 && Date.parse(stamp[1]) <= Date.now());
+    assert.equal(inventory.join('\n'), 'Available integration prefixes (2)\n[02] `catalog_only`\n[01] `echo`');
     const { tools } = await c.request('tools/list');
     assert.deepEqual(tools.map(tool => tool.name), starterTools);
     assert.match(tools[0].description, /^Pass known prefixes directly/);
