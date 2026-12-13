@@ -6,6 +6,7 @@ use reqwest::Method;
 use rmcp::{
     ClientHandler,
     model::{ProtocolVersion, Tool},
+    service::ServiceError,
     service::{ClientLifecycleMode, ClientServiceExt, RoleClient, RunningService},
     transport::streamable_http_client::{
         StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
@@ -17,7 +18,7 @@ use std::{
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use uuid::Uuid;
 
 const CACHE_WAIT: Duration = Duration::from_millis(300);
@@ -80,48 +81,125 @@ fn fresh(entry: &Entry) -> bool {
         .is_some_and(|age| age < entry.catalog.ttl_ms.unwrap_or(cap).min(cap))
 }
 
+const DISABLED: &str = "Integration disabled. Inform the user and check the configuration.";
+const AUTH: &str = "Authentication required. Ask the user to sign in.";
+const FAILED: &str =
+    "Integration failed to start. Inform the user and check the integration configuration.";
+const UNAVAILABLE: &str =
+    "The tool catalog is temporarily unavailable. Inform the user and retry later.";
+
+enum Poll {
+    Ready,
+    Starting,
+    Retry,
+}
+
+async fn catalog_state(
+    hub: &Hub,
+    server: &str,
+    check_failure_at: &mut Instant,
+) -> Result<Poll, String> {
+    let response = hub
+        .api(
+            Method::GET,
+            &format!("/api/servers/{server}"),
+            None,
+            HTTP_TIMEOUT,
+        )
+        .await?;
+    let data = &response["data"];
+    if data["config"]["enabled"] == false {
+        return Err(DISABLED.into());
+    }
+    match data["status"].as_str() {
+        Some("oauth_required") => Err(AUTH.into()),
+        Some("failed" | "error") => Err(FAILED.into()),
+        Some("connected") if data["tools"].as_array().is_some_and(Vec::is_empty) => Ok(Poll::Ready),
+        Some("connecting" | "starting") => Ok(Poll::Starting),
+        Some("disconnected") => {
+            // On-demand startup also reports disconnected. Only the collection endpoint
+            // exposes the last startup error. Never forward its raw diagnostics.
+            if Instant::now() >= *check_failure_at {
+                *check_failure_at = Instant::now() + Duration::from_secs(10);
+                let all = hub
+                    .api(Method::GET, "/api/servers", None, HTTP_TIMEOUT)
+                    .await?;
+                if all["data"].as_array().is_some_and(|entries| {
+                    entries.iter().any(|entry| {
+                        entry["name"] == server
+                            && entry["status"] == "disconnected"
+                            && entry["error"].as_str().is_some_and(|e| !e.is_empty())
+                    })
+                }) {
+                    return Err(FAILED.into());
+                }
+            }
+            if data["config"]["startOnDemand"] == true
+                || data["config"]["options"]["startOnDemand"] == true
+            {
+                Ok(Poll::Starting)
+            } else {
+                Ok(Poll::Retry)
+            }
+        }
+        _ => Ok(Poll::Retry),
+    }
+}
+
+async fn fetch_catalog(hub: &Hub, session: Uuid, server: &str) -> Result<Option<Catalog>, String> {
+    let Ok(client) = connect(hub, session, server).await else {
+        return Ok(None);
+    };
+    let mut delay = Duration::from_millis(500);
+    let mut check_failure_at = Instant::now();
+    loop {
+        let merged = match client.list_all_tools_with_max_pages(64).await {
+            Ok(merged) => merged,
+            Err(
+                ServiceError::TransportClosed
+                | ServiceError::TransportSend(_)
+                | ServiceError::Timeout { .. },
+            ) => return Ok(None),
+            Err(_) => {
+                return Err(
+                    "MCPHub could not list tools. Inform the user and check the integration."
+                        .into(),
+                );
+            }
+        };
+        if merged.items.is_empty() {
+            match catalog_state(hub, server, &mut check_failure_at).await? {
+                Poll::Retry => return Ok(None),
+                Poll::Starting => {
+                    sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(5));
+                    continue;
+                }
+                Poll::Ready => {}
+            }
+        }
+        return Ok(Some(Catalog {
+            tools: merged.items,
+            ttl_ms: merged.ttl_ms,
+        }));
+    }
+}
+
 pub async fn live(hub: &Hub, session: Uuid, server: &str) -> Result<Catalog, String> {
     hub.ready().await?;
     timeout(HTTP_TIMEOUT, async {
-        let client = connect(hub, session, server).await?;
-        loop {
-            let merged = client
-                .list_all_tools_with_max_pages(64)
-                .await
-                .map_err(|_| "MCPHub could not list tools for the selected server".to_owned())?;
-            if !merged.items.is_empty() {
-                return Ok(Catalog {
-                    tools: merged.items,
-                    ttl_ms: merged.ttl_ms,
-                });
+        for delay in [0, 1, 3] {
+            if delay > 0 {
+                sleep(Duration::from_secs(delay)).await;
             }
-            // An empty projection is also returned while MCPHub primes a new on-demand server.
-            let status = hub
-                .api(
-                    Method::GET,
-                    &format!("/api/servers/{server}"),
-                    None,
-                    HTTP_TIMEOUT,
-                )
-                .await?;
-            match status["data"]["status"].as_str() {
-                Some("oauth_required") => return Err("The backend requires OAuth".into()),
-                Some("connected")
-                    if status["data"]["tools"]
-                        .as_array()
-                        .is_some_and(Vec::is_empty) =>
-                {
-                    return Ok(Catalog {
-                        tools: merged.items,
-                        ttl_ms: merged.ttl_ms,
-                    });
-                }
-                _ => sleep(Duration::from_millis(500)).await,
+            if let Some(catalog) = fetch_catalog(hub, session, server).await? {
+                return Ok(catalog);
             }
         }
+        Err(UNAVAILABLE.to_owned())
     })
     .await
-    .map_err(|_| "Timed out waiting for the server tool catalog".to_owned())?
+    .map_err(|_| UNAVAILABLE.to_owned())?
 }
 
 async fn refresh(
@@ -188,6 +266,7 @@ pub async fn get(
     if let Some(entry) = cached {
         return match timeout(CACHE_WAIT, &mut refresh).await {
             Ok(Ok(Ok(tools))) => Ok((tools, "live")),
+            Ok(Ok(Err(e))) if matches!(e.as_str(), AUTH | FAILED | DISABLED) => Err(e),
             _ => Ok((entry.catalog.tools, "last_known")),
         };
     }

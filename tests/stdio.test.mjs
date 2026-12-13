@@ -126,17 +126,25 @@ function catalogResponse(name) {
   return { resultType: 'complete', tools, ttlMs: 0, cacheScope: 'private' };
 }
 
-test('local discovery, last-known catalog during HTTP startup, and background refresh', async () => {
+test('local discovery, background refresh and bounded catalog retries', async () => {
   const dir = await profile();
   let state = 'cold';
   let catalogName = 'first';
   let listRequests = 0;
   let backendCalls = 0;
+  let emptyStatus;
+  let startupError;
+  let remainingEmpty = 0;
   let releaseList;
   const server = createServer(async (req, res) => {
     const reply = (value, status = 200) => res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
     if (req.url === '/readyz') return reply({ status: state === 'cold' ? 'not_ready' : 'ready' }, state === 'cold' ? 503 : 200);
-    if (req.url === '/api/servers') return reply({ success: true, data: [] });
+    if (req.url === '/api/servers') return reply({ success: true, data: [
+      { name: 'catalog_only', status: 'disconnected', error: startupError },
+    ] });
+    if (req.url === '/api/servers/catalog_only') return reply({
+      success: true, data: { status: emptyStatus, config: { startOnDemand: true }, tools: [] },
+    });
     if (req.method !== 'POST') return res.writeHead(405).end();
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -147,6 +155,10 @@ test('local discovery, last-known catalog during HTTP startup, and background re
     } });
     if (method === 'tools/list') {
       listRequests++;
+      if (remainingEmpty > 0) {
+        remainingEmpty--;
+        return reply({ jsonrpc: '2.0', id, result: { ...catalogResponse('unused'), tools: [] } });
+      }
       if (state === 'blocked') await new Promise(resolve => { releaseList = resolve; });
       return reply({ jsonrpc: '2.0', id, result: catalogResponse(catalogName) });
     }
@@ -215,6 +227,45 @@ test('local discovery, last-known catalog during HTTP startup, and background re
     const forwarded = await replacement.call('call_tool', { server: 'echo', tool: 'second', arguments: { text: 'live' } });
     assert.equal(forwarded.isError ?? false, false, JSON.stringify(forwarded));
     assert.deepEqual(forwarded.structuredContent, { echo: 'live' });
+    assert.equal(backendCalls, 1);
+
+    // Empty catalogs need a status check. A failed lookup must not trigger tools/call.
+    async function lookup(status, emptyCount = Infinity) {
+      emptyStatus = status;
+      remainingEmpty = emptyCount;
+      listRequests = 0;
+      return replacement.call('get_tool_commands', { server: 'catalog_only' });
+    }
+    const auth = await lookup('oauth_required');
+    assert.equal(auth.isError, true);
+    assert.match(auth.content[0].text, /Ask the user to sign in/);
+    assert.equal(listRequests, 1);
+
+    startupError = 'private diagnostic';
+    const failed = await lookup('disconnected');
+    assert.equal(failed.isError, true);
+    assert.match(failed.content[0].text, /failed to start/);
+    assert.doesNotMatch(failed.content[0].text, /private diagnostic/);
+    assert.equal(listRequests, 1);
+    startupError = undefined;
+
+    const started = Date.now();
+    const unavailable = await lookup('unknown');
+    assert.equal(unavailable.isError, true);
+    assert.match(unavailable.content[0].text, /retry later/);
+    assert.equal(listRequests, 3);
+    assert.ok(Date.now() - started >= 3900);
+
+    const ready = await lookup('disconnected', 2);
+    assert.equal(ready.structuredContent.tools.length, 2);
+    assert.equal(listRequests, 3);
+    const cachedAuth = await lookup('oauth_required');
+    assert.equal(cachedAuth.isError, true);
+    assert.match(cachedAuth.content[0].text, /Ask the user to sign in/);
+    assert.equal(listRequests, 1);
+    const empty = await lookup('connected');
+    assert.deepEqual(empty.structuredContent.tools, []);
+    assert.equal(listRequests, 1);
     assert.equal(backendCalls, 1);
   } finally {
     releaseList?.();
