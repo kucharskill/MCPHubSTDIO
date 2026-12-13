@@ -27,12 +27,20 @@ pub struct Gateway {
 #[derive(Deserialize)]
 struct Target {
     server: String,
-    tool: Option<String>,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Query {
+    prefix: Option<String>,
+    tool: Option<String>,
+    #[serde(default)]
+    with_arguments: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Invocation {
-    server: String,
     tool: String,
     #[serde(default)]
     arguments: JsonObject,
@@ -139,40 +147,93 @@ fn tool(name: &'static str, desc: impl Into<String>, properties: Value, required
     }).as_object().expect("tool schema object").clone()))
 }
 
+fn split_name(name: &str) -> Result<(&str, &str), String> {
+    let (prefix, tool) = name
+        .split_once('.')
+        .filter(|(_, t)| !t.is_empty())
+        .ok_or("Use prefix.tool")?;
+    Ok((server_name(prefix)?, tool))
+}
+
+fn numbered(lines: Vec<String>) -> String {
+    let count = lines.len();
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, line)| format!("[{:02}] {line}", count - i))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn summary(name: &str, description: &str) -> String {
+    let desc = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    if desc.is_empty() {
+        format!("`{name}`")
+    } else {
+        format!("`{name}`: {desc}")
+    }
+}
+
+fn text(message: String) -> CallToolResponse {
+    CallToolResponse::Complete(CallToolResult::success(vec![ContentBlock::text(message)]))
+}
+
 impl Gateway {
     fn inventory(&self, include_descriptions: bool) -> String {
-        let Ok(mut servers) = self.hub.profile.servers() else {
-            return "The local server directory could not be read.".into();
+        let Ok(servers) = self.hub.profile.servers() else {
+            return "Cannot read integration prefixes.".into();
         };
-        servers.retain(|_, server| server.enabled);
-        if servers.is_empty() {
-            return "No backend MCP servers are registered yet.".into();
-        }
-        if !include_descriptions {
-            let count = servers.len();
-            let names = servers.into_keys().collect::<Vec<_>>().join(", ");
-            return format!("Available integrations ({count}), including: {names}.");
-        }
-
-        servers
+        let count = servers.len();
+        let lines = servers
             .into_iter()
-            .enumerate()
-            .map(|(index, (name, server))| {
-                let entry = format!("{}. `{name}`", index + 1);
-                let description = server
-                    .description
-                    .unwrap_or_default()
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if description.is_empty() {
-                    entry
-                } else {
-                    format!("{entry}: {description}")
-                }
+            .map(|(name, config)| {
+                summary(
+                    &name,
+                    if include_descriptions {
+                        config["description"].as_str().unwrap_or_default()
+                    } else {
+                        ""
+                    },
+                )
             })
-            .collect::<Vec<_>>()
-            .join("\n")
+            .collect();
+        format!(
+            "Available integration prefixes ({count})\n{}",
+            numbered(lines)
+        )
+    }
+
+    fn cached_list(&self, with_arguments: bool) -> Result<CallToolResponse, String> {
+        let mut lines = Vec::new();
+        let mut count = 0;
+        for (prefix, config) in self.hub.profile.servers().map_err(|e| e.to_string())? {
+            let key = crate::profile::catalog_key(&prefix, config).map_err(|e| e.to_string())?;
+            match catalog::snapshot(&self.hub, &key) {
+                None => lines.push(format!(
+                    "`{prefix}` (refresh required: `get_tools({{\"prefix\":\"{prefix}\"}})`)"
+                )),
+                Some(tools) if tools.is_empty() => {
+                    lines.push(format!("`{prefix}` (empty catalog)"))
+                }
+                Some(tools) => {
+                    count += tools.len();
+                    for t in tools {
+                        let mut line = summary(
+                            &format!("{prefix}.{}", t.name),
+                            t.description.as_deref().unwrap_or_default(),
+                        );
+                        if with_arguments {
+                            line.push_str(&format!(" {}", json!(t.input_schema)));
+                        }
+                        lines.push(line);
+                    }
+                }
+            }
+        }
+        Ok(text(format!(
+            "Last known tools ({count})\n{}",
+            numbered(lines)
+        )))
     }
 
     fn modern(context: &RequestContext<RoleServer>) -> bool {
@@ -184,17 +245,15 @@ impl Gateway {
     fn definitions(context: &RequestContext<RoleServer>) -> Vec<Tool> {
         let server = json!({"type":"string","description":"Integration name"});
         let mut description = String::from(
-            "Call get_tool_commands({}) to list integrations and their descriptions. Pass a server name to get its tools and argument schemas for call_tool.",
+            "List last known tools and descriptions from cache. Optional prefix loads one integration. Set withArguments for schemas or pass tool (prefix.name) for one complete definition.",
         );
         if Self::modern(context) {
-            description.push_str(" Read tool schemas from response.structuredContent.tools.");
+            description.push_str(" For targeted schemas read response.structuredContent.tools.");
         }
         vec![
-            tool("get_tool_commands", description,
-                json!({"server":server,"tool":{"type":"string","description":"Optional exact name to return just one tool schema"}}), &[])
+            tool("get_tools", description,json!({"prefix":server,"tool":{"type":"string"},"withArguments":{"type":"boolean","default":false}}),&[])
                 .with_annotations(ToolAnnotations::new().read_only(true)),
-            tool("call_tool", "Run one backend MCP tool using its exact name and argument schema from get_tool_commands.",
-                json!({"server":server,"tool":{"type":"string"},"arguments":{"type":"object"}}), &["server","tool"]),
+            tool("call","Run a tool by its full name (prefix.name) with arguments from get_tools.",json!({"tool":{"type":"string"},"arguments":{"type":"object"}}),&["tool"]),
             tool("add_mcp_as_integration", "Register an MCP integration and verify its live tool catalog. npm: and uvx: install and run the specified package. local: uses a source configured in the profile.",
                 json!({"server":server,"source":{"type":"string","description":"npm:<package>, uvx:<package>, local:<alias> or Streamable HTTP URL"},"description":{"type":"string"}}), &["server","source","description"])
                 .with_annotations(ToolAnnotations::new().destructive(false)),
@@ -212,32 +271,48 @@ impl Gateway {
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, String> {
         match params.name.as_ref() {
-            "get_tool_commands" => {
-                if params.arguments.as_ref().is_none_or(JsonObject::is_empty) {
-                    return Ok(CallToolResponse::Complete(CallToolResult::success(vec![
-                        ContentBlock::text(self.inventory(true)),
-                    ])));
-                }
-                let target: Target = parse(params.arguments)?;
-                let server = server_name(&target.server)?;
-                let (mut tools, catalog_source) =
-                    catalog::get(self.hub.clone(), self.session, server.into()).await?;
-                if let Some(tool) = target.tool {
-                    tools.retain(|candidate| candidate.name == tool);
+            "get_tools" => {
+                let query: Query = parse(params.arguments)?;
+                let (prefix, exact) = match (query.prefix.as_deref(), query.tool.as_deref()) {
+                    (None, None) => return self.cached_list(query.with_arguments),
+                    (Some(p), None) => (server_name(p)?, None),
+                    (None, Some(name)) => {
+                        let (p, t) = split_name(name)?;
+                        (p, Some(t))
+                    }
+                    _ => return Err("Specify either prefix or tool".into()),
+                };
+                let (mut tools, source) =
+                    catalog::get(self.hub.clone(), self.session, prefix.into()).await?;
+                if let Some(name) = exact {
+                    tools.retain(|t| t.name == name);
                     if tools.is_empty() {
                         return Err("That tool is absent from the returned catalog".into());
                     }
                 }
-                let catalog = json!({
-                    "server":server,"callWith":"call_tool","catalogSource":catalog_source,"tools":tools
-                });
+                for t in &mut tools {
+                    t.name = format!("{prefix}.{}", t.name).into();
+                }
+                if exact.is_none() && !query.with_arguments {
+                    let lines = tools
+                        .iter()
+                        .map(|t| summary(&t.name, t.description.as_deref().unwrap_or_default()))
+                        .collect();
+                    return Ok(text(format!(
+                        "Tools ({}, {source})\n{}",
+                        tools.len(),
+                        numbered(lines)
+                    )));
+                }
+                let catalog =
+                    json!({"prefix":prefix,"callWith":"call","catalogSource":source,"tools":tools});
                 let result = if Self::modern(context) {
                     let names = tools.iter().map(|t| t.name.as_ref()).collect::<Vec<&str>>();
                     let summary = if names.is_empty() {
                         "No tools returned.".to_owned()
                     } else {
                         format!(
-                            "Tools ({}): {}. Read response.structuredContent.tools for descriptions and inputSchema. Pass entry.name as tool in call_tool.",
+                            "Tools ({}): {}. Read response.structuredContent.tools for descriptions and inputSchema. Pass entry.name as tool in call.",
                             names.len(),
                             names.join(", ")
                         )
@@ -250,10 +325,11 @@ impl Gateway {
                 };
                 Ok(CallToolResponse::Complete(result))
             }
-            "call_tool" => {
+            "call" => {
                 let invocation: Invocation = parse(params.arguments)?;
-                let server = server_name(&invocation.server)?;
-                self.hub
+                let (server, name) = split_name(&invocation.tool)?;
+                let key = self
+                    .hub
                     .profile
                     .catalog_key(server)
                     .map_err(|e| e.to_string())?;
@@ -264,18 +340,45 @@ impl Gateway {
                 )
                 .await
                 .map_err(|_| "Timed out connecting to the selected MCP endpoint".to_owned())??;
-                let mut request = CallToolRequestParams::new(invocation.tool)
+                let mut request = CallToolRequestParams::new(name.to_owned())
                     .with_arguments(invocation.arguments);
                 request.input_responses = params.input_responses;
                 request.request_state = params.request_state;
-                timeout(reply_timeout(), client.peer().call_tool_once(request))
+                let mut response = timeout(reply_timeout(), client.peer().call_tool_once(request))
                     .await
                     .map_err(|_| {
                         "Backend tool response timed out. The outcome is unknown.".to_owned()
                     })?
                     .map_err(|_| {
-                        "MCPHub did not return a tool result. The outcome is unknown.".into()
-                    })
+                        "MCPHub did not return a tool result. The outcome is unknown.".to_owned()
+                    })?;
+                if let CallToolResponse::Complete(result) = &mut response
+                    && result.is_error == Some(true)
+                    && result
+                        .content
+                        .iter()
+                        .filter_map(|block| block.as_text())
+                        .any(|block| {
+                            let message = block.text.to_ascii_lowercase();
+                            [
+                                "invalid arguments",
+                                "invalid params",
+                                "missing required argument",
+                                "input validation error",
+                            ]
+                            .iter()
+                            .any(|marker| message.contains(marker))
+                        })
+                    && let Some(tool) = catalog::snapshot(&self.hub, &key)
+                        .and_then(|tools| tools.into_iter().find(|t| t.name == name))
+                {
+                    result.content.push(ContentBlock::text(format!(
+                        "Last known inputSchema for {}: {}",
+                        invocation.tool,
+                        json!(tool.input_schema)
+                    )));
+                }
+                Ok(response)
             }
             "add_mcp_as_integration" => {
                 let input: Add = parse(params.arguments)?;
@@ -350,7 +453,7 @@ impl ServerHandler for Gateway {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_protocol_version(ProtocolVersion::LATEST)
             .with_instructions(format!(
-                "Call get_tool_commands({{}}) to list all integrations and their descriptions. {}",
+                "Use get_tools with a prefix to list its tools.\n{}",
                 self.inventory(false)
             ))
     }

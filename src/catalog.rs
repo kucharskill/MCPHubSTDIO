@@ -67,6 +67,13 @@ pub struct Catalog {
     ttl_ms: Option<u64>,
 }
 
+pub fn snapshot(hub: &Hub, key: &str) -> Option<Vec<Tool>> {
+    let path = hub.profile.dir.join("catalog").join(format!("{key}.json"));
+    read_json::<Entry>(&path)
+        .ok()
+        .map(|entry| entry.catalog.tools)
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

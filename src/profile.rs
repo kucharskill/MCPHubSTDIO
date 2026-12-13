@@ -26,17 +26,6 @@ pub struct Profile {
     credentials: Credentials,
 }
 
-#[derive(Deserialize)]
-pub struct Server {
-    pub description: Option<String>,
-    #[serde(default = "enabled")]
-    pub enabled: bool,
-}
-
-fn enabled() -> bool {
-    true
-}
-
 pub fn default_dir() -> io::Result<PathBuf> {
     let base = env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -162,13 +151,15 @@ impl Profile {
         &self.credentials.jwt_secret
     }
 
-    pub fn servers(&self) -> io::Result<BTreeMap<String, Server>> {
+    pub fn servers(&self) -> io::Result<BTreeMap<String, Value>> {
         #[derive(Deserialize)]
         struct Settings {
             #[serde(rename = "mcpServers")]
-            servers: BTreeMap<String, Server>,
+            servers: BTreeMap<String, Value>,
         }
-        read_json::<Settings>(&self.settings_path()).map(|value| value.servers)
+        let mut servers = read_json::<Settings>(&self.settings_path())?.servers;
+        servers.retain(|_, v| v.is_object() && v["enabled"] != false);
+        Ok(servers)
     }
 
     pub fn source(&self, alias: &str) -> io::Result<Option<Value>> {
@@ -180,16 +171,26 @@ impl Profile {
     }
 
     pub fn catalog_key(&self, server: &str) -> io::Result<String> {
-        let settings: Value = read_json(&self.settings_path())?;
-        let config = settings["mcpServers"]
-            .get(server)
-            .filter(|value| value.is_object() && value["enabled"] != false)
+        let config = self
+            .servers()?
+            .remove(server)
             .ok_or_else(|| io::Error::other("The requested MCP is missing or disabled"))?;
-        let mut hash = Sha256::new();
-        hash.update(b"catalog-v1\0");
-        hash.update(server.as_bytes());
-        hash.update([0]);
-        hash.update(serde_json::to_vec(config)?);
-        Ok(format!("{:x}", hash.finalize()))
+        catalog_key(server, config)
     }
+}
+
+pub fn catalog_key(server: &str, mut config: Value) -> io::Result<String> {
+    if let Some(options) = config.get_mut("options").and_then(Value::as_object_mut) {
+        options.remove("timeout");
+        options.remove("maxTotalTimeout");
+        if options.is_empty() {
+            config.as_object_mut().unwrap().remove("options");
+        }
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"catalog-v1\0");
+    hash.update(server.as_bytes());
+    hash.update([0]);
+    hash.update(serde_json::to_vec(&config)?);
+    Ok(format!("{:x}", hash.finalize()))
 }

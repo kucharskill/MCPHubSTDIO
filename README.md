@@ -1,6 +1,6 @@
 # MCPHubSTDIO
 
-Connect a stdio MCP client to one shared, local [MCPHub](https://github.com/samanhappy/mcphub). The Rust starter handles MCP 2026-07-28 discovery, legacy initialization and ping, and `tools/list` locally. The tool description includes the names and descriptions of configured backends so the agent can pick one before fetching its tool schemas.
+Connect a stdio MCP client to one shared, local [MCPHub](https://github.com/samanhappy/mcphub). The Rust starter handles MCP 2026-07-28 discovery, legacy initialization and ping, and `tools/list` locally. Discovery lists the available integration prefixes.
 
 Each Windows user gets a local profile. The first starter launches MCPHub through `npx`, and later starters use the running instance. MCPHub talks to backend servers and can keep stdio backends idle between calls. It uses JSON settings and listens only on loopback.
 
@@ -30,12 +30,13 @@ To override these defaults, set values from 1 to 2,147,483,647 in whole millisec
 
 ## Use
 
-- `get_tool_commands` shows the server directory with no arguments. Pass `server` to get that MCP's tool names, descriptions and schemas. Add an exact `tool` name to get a single schema.
-- `call_tool` takes the server name, exact tool name and its `arguments`. It returns the backend tool result.
+- `get_tools({})` lists last known tools and descriptions from local cache. Each missing integration appears in the same list with a refresh hint. Use `get_tools({"prefix":"echo"})` to load one integration.
+- `get_tools({"tool":"echo.repeat"})` returns the full definition of one tool. Set `withArguments` to `true` when listing tools to include argument schemas.
+- `call({"tool":"echo.repeat","arguments":{"text":"hello"}})` runs the selected tool. Replace `echo.repeat` with a name returned by `get_tools`. For recognized argument errors, the starter includes the cached input schema if available.
 - `add_mcp_as_integration` registers an MCP integration and checks its live tool catalog. Supply `server` as the integration name, along with `description` and a `source` such as `npm:@scope/package`, `uvx:package`, `https://example.com/mcp`, or `local:alias`.
 - `reload_integration` reconnects a selected integration and refreshes its catalog. `remove_integration` removes its registration. Both accept the integration name in `server`.
 
-The starter stores the last verified catalog for each server configuration. When a refresh takes more than 300 ms, it can return that snapshot as `catalogSource: last_known` and update it when MCPHub replies. Tool calls use the live hub. On first use, fetching an uncached catalog waits for the hub. Startup may also prompt MCPHub to populate its own missing backend catalogs.
+Changing only `options.timeout` or `options.maxTotalTimeout` preserves the cached catalog. When a refresh takes more than 300 ms, it can return that snapshot as `catalogSource: last_known` and update it when MCPHub replies. Tool calls use the live hub. On first use, fetching an uncached catalog waits for the hub. Startup may also prompt MCPHub to populate its own missing backend catalogs.
 
 The default profile is `%LOCALAPPDATA%\MCPHubSTDIO`, using port `31321`. It contains `mcp_settings.json`, the catalog cache, and `hub.log`. For a separate instance, pass both `--profile-dir` and a free `--port`. The hub stays up when a client closes its stdio connection. Its logs can include backend diagnostics, and its profile holds the local hub credentials.
 

@@ -18,8 +18,8 @@ const modern = '2026-07-28';
 const legacy = '2025-11-25';
 const info = { name: 'test-client', version: '1.0.0' };
 const starterTools = [
-  'get_tool_commands',
-  'call_tool',
+  'get_tools',
+  'call',
   'add_mcp_as_integration',
   'reload_integration',
   'remove_integration',
@@ -164,6 +164,9 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     }
     if (method === 'tools/call') {
       backendCalls++;
+      if (params.name === 'second' && !params.arguments.text) return reply({ jsonrpc: '2.0', id, result: {
+        resultType: 'complete', isError: true, content: [{type: 'text', text: 'Missing required argument: text'}],
+      } });
       if (params.arguments.text === 'slow') await delay(800);
       return reply({ jsonrpc: '2.0', id, result: {
         resultType: 'complete',
@@ -186,23 +189,35 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     await writeFile(settings, JSON.stringify(cfg));
     const discovery = await c.request('server/discover');
     assert.equal(discovery.instructions,
-      'Call get_tool_commands({}) to list all integrations and their descriptions. Available integrations (2), including: catalog_only, echo.');
+      'Use get_tools with a prefix to list its tools.\nAvailable integration prefixes (2)\n[02] `catalog_only`\n[01] `echo`');
     const { tools } = await c.request('tools/list');
     assert.deepEqual(tools.map(tool => tool.name), starterTools);
-    assert.match(tools[0].description, /^Call get_tool_commands\(\{\}\) to list integrations/);
+    assert.match(tools[0].description, /^List last known tools/);
     assert.doesNotMatch(tools[0].description, /Echo fixture|catalog_only/);
     assert.match(tools[0].description, /response\.structuredContent\.tools/);
-    const directory = await c.call('get_tool_commands');
-    assert.equal(directory.content[0].text, '1. `catalog_only`\n2. `echo`: Echo fixture');
+    const directory = await c.call('get_tools');
+    assert.match(directory.content[0].text, /\[02\] .catalog_only. \(refresh required: .*get_tools.*\n\[01\] .echo. \(refresh required:/);
+    assert.doesNotMatch(directory.content[0].text, /disabled/);
     assert.equal(listRequests, 0);
     state = 'ready';
-    const original = await c.call('get_tool_commands', { server: 'echo' });
+    const original = await c.call('get_tools', { prefix: 'echo', withArguments: true });
     assert.equal(original.isError, false, JSON.stringify(original));
     assert.equal(original.content.length, 1);
-    assert.match(original.content[0].text, /^Tools \(2\): first, other\. Read response\.structuredContent\.tools/);
+    assert.match(original.content[0].text, /^Tools \(2\): echo.first, echo.other\. Read response\.structuredContent\.tools/);
     assert.match(original.content[0].text, /inputSchema.*entry\.name/);
     assert.doesNotMatch(original.content[0].text, /"arguments"|"type"/);
-    assert.deepEqual(original.structuredContent.tools, catalogResponse('first').tools);
+    assert.deepEqual(original.structuredContent.tools, catalogResponse('first').tools.map(t => ({ ...t, name: 'echo.' + t.name })));
+    assert.equal(listRequests, 1);
+    cfg.mcpServers.echo.options = {timeout: 1500, maxTotalTimeout: 5000};
+    await writeFile(settings, JSON.stringify(cfg));
+    const cached = (await c.call('get_tools')).content[0].text;
+    assert.match(cached, /\[03\] .catalog_only. \(refresh required: .*\n\[02\] .echo.first.: Fixture description\n\[01\] .echo.other./);
+    assert.doesNotMatch(cached, /inputSchema|required":/);
+    cfg.mcpServers.echo.command = 'changed';
+    await writeFile(settings, JSON.stringify(cfg));
+    assert.doesNotMatch((await c.call('get_tools')).content[0].text, /echo.first/);
+    delete cfg.mcpServers.echo.command;
+    await writeFile(settings, JSON.stringify(cfg));
     assert.equal(listRequests, 1);
     await c.close(true);
 
@@ -211,11 +226,11 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     await replacement.open(legacy);
     assert.doesNotMatch((await replacement.request('tools/list')).tools[0].description, /structuredContent/);
     await replacement.request('ping');
-    const fallback = await replacement.call('get_tool_commands', { server: 'echo' }, 2500);
+    const fallback = await replacement.call('get_tools', { prefix: 'echo', withArguments: true }, 2500);
     assert.equal(fallback.isError, false, JSON.stringify(fallback));
     assert.equal(fallback.structuredContent.catalogSource, 'last_known');
     assert.deepEqual(JSON.parse(fallback.content[0].text), fallback.structuredContent);
-    assert.deepEqual(fallback.structuredContent.tools, catalogResponse('first').tools);
+    assert.deepEqual(fallback.structuredContent.tools, catalogResponse('first').tools.map(t => ({ ...t, name: 'echo.' + t.name })));
     assert.equal(listRequests, 1);
     state = 'blocked';
     catalogName = 'second';
@@ -225,7 +240,7 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     const cacheDir = join(dir, 'catalog');
     const cachedPath = join(cacheDir, (await readdir(cacheDir)).find(file => file.endsWith('.json')));
     await eventually(async () => (await readFile(cachedPath, 'utf8')).includes('"second"'));
-    const forwarded = await replacement.call('call_tool', { server: 'echo', tool: 'second', arguments: { text: 'live' } });
+    const forwarded = await replacement.call('call', { tool: 'echo.second', arguments: { text: 'live' } });
     assert.equal(forwarded.isError ?? false, false, JSON.stringify(forwarded));
     assert.deepEqual(forwarded.structuredContent, { echo: 'live' });
     assert.equal(backendCalls, 1);
@@ -235,7 +250,7 @@ test('local discovery, background refresh and bounded catalog retries', async ()
       emptyStatus = status;
       remainingEmpty = emptyCount;
       listRequests = 0;
-      return replacement.call('get_tool_commands', { server: 'catalog_only' });
+      return replacement.call('get_tools', { prefix: 'catalog_only', withArguments: true });
     }
     const auth = await lookup('oauth_required');
     assert.equal(auth.isError, true);
@@ -269,10 +284,18 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     assert.equal(listRequests, 1);
     assert.equal(backendCalls, 1);
 
-    const slow = await replacement.call('call_tool', { server: 'echo', tool: 'second', arguments: { text: 'slow' } });
+    const slow = await replacement.call('call', { tool: 'echo.second', arguments: { text: 'slow' } });
     assert.equal(slow.isError, true);
     assert.match(slow.content[0].text, /timed out.*unknown/);
     assert.equal(backendCalls, 2);
+    const invalid = await replacement.call('call', {tool: 'echo.second'});
+    assert.equal(invalid.isError, true);
+    assert.match(invalid.content[1].text, /inputSchema.*required.*text/);
+    assert.equal(backendCalls, 3);
+    remainingEmpty = 0;
+    const brief = await replacement.call('get_tools', {prefix:'echo'});
+    assert.match(brief.content[0].text, /echo.second/);
+    assert.doesNotMatch(brief.content[0].text, /inputSchema/);
   } finally {
     releaseList?.();
     await replacement?.close();
@@ -311,9 +334,9 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
     const added = await a.call('add_mcp_as_integration', { server: 'echo', source: 'local:fixture', description: 'Legacy echo' }, 150000);
     assert.equal(added.isError, false, JSON.stringify(added));
     assert.equal(added.structuredContent.liveTools, 1);
-    const single = await a.call('get_tool_commands', { server: 'echo', tool: 'echo' });
-    assert.match(single.content[0].text, /^Tools \(1\): echo\./);
-    assert.deepEqual(single.structuredContent.tools.map(t => t.name), ['echo']);
+    const single = await a.call('get_tools', { tool: 'echo.echo' });
+    assert.match(single.content[0].text, /^Tools \(1\): echo\.echo\./);
+    assert.deepEqual(single.structuredContent.tools.map(t => t.name), ['echo.echo']);
     assert.deepEqual(single.structuredContent.tools[0].inputSchema.required, ['text']);
     pid = await eventually(() => hubPid(port));
     const settings = JSON.parse(await readFile(join(dir, 'mcp_settings.json'), 'utf8'));
@@ -322,14 +345,14 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
     assert.equal((await fetch(`http://127.0.0.1:${port}/api/servers`)).status, 401);
     await a.close(true);
 
-    const catalog = await b.call('get_tool_commands', { server: 'echo' });
+    const catalog = await b.call('get_tools', { prefix: 'echo', withArguments: true });
     assert.equal(catalog.isError, false, JSON.stringify(catalog));
     assert.deepEqual(JSON.parse(catalog.content[0].text), catalog.structuredContent);
     const name = catalog.structuredContent.tools[0].name;
-    const result = await b.call('call_tool', { server: 'echo', tool: name, arguments: { text: 'alive' } });
+    const result = await b.call('call', { tool: name, arguments: { text: 'alive' } });
     assert.equal(result.isError ?? false, false, JSON.stringify(result));
     assert.deepEqual(result.structuredContent, { echo: 'alive' });
-    const expired = await b.call('call_tool', { server: 'echo', tool: name, arguments: { text: 'slow' } });
+    const expired = await b.call('call', { tool: name, arguments: { text: 'slow' } });
     assert.equal(expired.isError, true);
     assert.match(expired.content[0].text, /REQUEST_TIMEOUT|Request timed out/i);
     assert.equal(hubPid(port), pid);
