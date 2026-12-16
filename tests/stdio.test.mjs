@@ -134,6 +134,7 @@ test('local discovery, background refresh and bounded catalog retries', async ()
   let backendCalls = 0;
   let emptyStatus;
   let startupError;
+  let reloads = 0;
   let remainingEmpty = 0;
   let releaseList;
   const server = createServer(async (req, res) => {
@@ -145,6 +146,10 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     if (req.url === '/api/servers/catalog_only') return reply({
       success: true, data: { status: emptyStatus, config: { startOnDemand: true }, tools: [] },
     });
+    if (req.url === '/api/servers/catalog_only/reload' && req.method === 'POST') {
+      reloads++;
+      return reply({ success: true });
+    }
     if (req.method !== 'POST') return res.writeHead(405).end();
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -261,14 +266,6 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     assert.match(auth.content[0].text, /Ask the user to sign in/);
     assert.equal(listRequests, 1);
 
-    startupError = 'private diagnostic';
-    const failed = await lookup('disconnected');
-    assert.equal(failed.isError, true);
-    assert.match(failed.content[0].text, /failed to start/);
-    assert.doesNotMatch(failed.content[0].text, /private diagnostic/);
-    assert.equal(listRequests, 1);
-    startupError = undefined;
-
     const started = Date.now();
     const unavailable = await lookup('unknown');
     assert.equal(unavailable.isError, true);
@@ -279,6 +276,25 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     const ready = await lookup('disconnected', 2);
     assert.match(ready.content[0].text, /^Tools \(2,/);
     assert.equal(listRequests, 3);
+
+    startupError = 'private diagnostic';
+    assert.equal(reloads, 0);
+    const recovered = await lookup('disconnected', 1);
+    assert.match(recovered.content[0].text, /^Tools \(2,/);
+    assert.equal(listRequests, 2);
+    assert.equal(reloads, 1);
+    const failed = await lookup('disconnected');
+    assert.equal(failed.isError, true);
+    assert.match(failed.content[0].text, /failed to start/);
+    assert.doesNotMatch(failed.content[0].text, /private diagnostic/);
+    assert.equal(listRequests, 1);
+    assert.equal(reloads, 1);
+    remainingEmpty = 0;
+    const manual = await replacement.call('reload_integration', { server: 'catalog_only' });
+    assert.equal(manual.structuredContent.liveTools, 2);
+    assert.equal(reloads, 2);
+    startupError = undefined;
+
     const cachedAuth = await lookup('oauth_required');
     assert.equal(cachedAuth.isError, true);
     assert.match(cachedAuth.content[0].text, /Ask the user to sign in/);

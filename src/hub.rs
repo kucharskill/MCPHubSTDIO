@@ -2,6 +2,7 @@ use crate::profile::{Profile, lock_file};
 use reqwest::{Client, Method, StatusCode};
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     env,
     fs::OpenOptions,
     io,
@@ -34,6 +35,7 @@ pub struct Hub {
     pub profile: Arc<Profile>,
     pub http: Client,
     startup: Arc<Mutex<()>>,
+    auto_reloads: Arc<Mutex<HashMap<String, Instant>>>,
     verified: Arc<AtomicBool>,
 }
 
@@ -54,8 +56,14 @@ impl Hub {
             http,
             profile: Arc::new(profile),
             startup: Arc::new(Mutex::new(())),
+            auto_reloads: Default::default(),
             verified: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    pub async fn reserve_auto_reload(&self, server: &str) -> bool {
+        let mut attempts = self.auto_reloads.lock().await;
+        reserve_reload(&mut attempts, server, Instant::now())
     }
 
     pub fn url(&self, path: &str) -> String {
@@ -252,4 +260,31 @@ fn detached(command: &mut Command) {
 fn detached(command: &mut Command) {
     use std::os::unix::process::CommandExt;
     command.process_group(0);
+}
+
+fn reserve_reload(attempts: &mut HashMap<String, Instant>, server: &str, now: Instant) -> bool {
+    attempts.retain(|_, last| now.duration_since(*last) < Duration::from_secs(600));
+    if attempts.contains_key(server) {
+        return false;
+    }
+    attempts.insert(server.to_owned(), now);
+    true
+}
+
+#[test]
+fn retry_window_is_per_integration_and_does_not_slide() {
+    let mut attempts = HashMap::new();
+    let now = Instant::now();
+    assert!(reserve_reload(&mut attempts, "a", now));
+    assert!(reserve_reload(&mut attempts, "b", now));
+    assert!(!reserve_reload(
+        &mut attempts,
+        "a",
+        now + Duration::from_secs(599)
+    ));
+    assert!(reserve_reload(
+        &mut attempts,
+        "a",
+        now + Duration::from_secs(600)
+    ));
 }

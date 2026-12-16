@@ -209,6 +209,17 @@ pub async fn live(hub: &Hub, session: Uuid, server: &str) -> Result<Catalog, Str
     .map_err(|_| UNAVAILABLE.to_owned())?
 }
 
+pub async fn reload(hub: &Hub, server: &str) -> Result<(), String> {
+    hub.api(
+        Method::POST,
+        &format!("/api/servers/{server}/reload"),
+        Some(serde_json::json!({})),
+        HTTP_TIMEOUT,
+    )
+    .await?;
+    Ok(())
+}
+
 async fn refresh(
     hub: &Hub,
     session: Uuid,
@@ -238,7 +249,13 @@ async fn refresh(
     {
         return Ok(entry.catalog.tools);
     }
-    let catalog = live(hub, session, server).await?;
+    let catalog = match live(hub, session, server).await {
+        Err(error) if error == FAILED && hub.reserve_auto_reload(server).await => {
+            reload(hub, server).await.map_err(|_| error)?;
+            live(hub, session, server).await?
+        }
+        result => result?,
+    };
     if hub.profile.catalog_key(server).as_deref().ok() != Some(key) {
         return Err("The server configuration changed while fetching its catalog".into());
     }

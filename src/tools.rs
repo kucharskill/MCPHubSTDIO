@@ -432,14 +432,7 @@ impl Gateway {
                 let target: Target = parse(params.arguments)?;
                 let server = server_name(&target.server)?;
                 self.hub.ready().await?;
-                self.hub
-                    .api(
-                        Method::POST,
-                        &format!("/api/servers/{server}/reload"),
-                        Some(json!({})),
-                        catalog::HTTP_TIMEOUT,
-                    )
-                    .await?;
+                catalog::reload(&self.hub, server).await?;
                 self.verify_change(server, "reloaded").await
             }
             "remove_integration" => {
