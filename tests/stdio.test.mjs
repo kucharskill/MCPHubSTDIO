@@ -44,9 +44,9 @@ async function eventually(check, limit = 5000) {
   assert.fail('Timed out waiting for fixture state');
 }
 
-function client(dir, port, overrides = {}) {
+function client(dir, port, overrides = {}, base = { ...env, MCPHUB_STDIO_LOG: 'summary' }) {
   const args = ['--profile-dir', dir, '--port', String(port)];
-  const child = spawn(binary, args, { env: { ...env, TEMP:dir,TMP:dir,TMPDIR:dir, MCPHUB_STDIO_LOG:"summary", ...overrides }, windowsHide: true });
+  const child = spawn(binary, args, { env: { ...base, TEMP: dir, TMP: dir, TMPDIR: dir, ...overrides }, windowsHide: true });
   const pending = new Map();
   let sequence = 0;
   let stderr = '';
@@ -193,7 +193,7 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     res.writeHead(202).end();
   });
   const port = await listen(server);
-  const c = client(dir, port,{MCPHUB_STDIO_LOG:"full",FIXTURE_TOKEN:"never-log-fixture"});
+  const c = client(dir, port, { FIXTURE_TOKEN: 'never-log-fixture' }, { SystemRoot: env.SystemRoot });
   let replacement;
   try {
     await c.open();
@@ -222,6 +222,7 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     const page=await readLogs({hours:24,limit:2});
     assert.equal(page.events.length,2);
     assert.ok(page.full && page.nextBefore);
+    assert.doesNotMatch(JSON.stringify(page), /FIXTURE_TOKEN|never-log-fixture/);
     assert.equal(page.events[0].tool,'get_tools');
     assert.ok(page.events[0].responseBytes>0);
     assert.equal(page.events[0].id,page.events[1].id);
@@ -259,6 +260,8 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     state = 'cold';
     replacement = client(dir, port, { MCPHUB_STDIO_REPLY_TIMEOUT_MS: '300' });
     await replacement.open(legacy);
+    const summary = JSON.parse((await replacement.call('logs')).content[0].text);
+    assert.ok(summary.enabled && !summary.full);
     assert.doesNotMatch((await replacement.request('tools/list')).tools[0].description, /structuredContent/);
     await replacement.request('ping');
     const fallback = await replacement.call('get_tools', { tools: ['echo.first', 'echo.other'] }, 2500);
@@ -357,6 +360,14 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     const missing = await replacement.call('get_tools', {tools:['echo.unknown']});
     assert.equal(missing.isError, true);
     assert.match(missing.content[0].text, /echo.unknown/);
+    const disabled = client(dir, port, { MCPHUB_STDIO_LOG: 'off' });
+    try {
+      await disabled.open();
+      const status = JSON.parse((await disabled.call('logs')).content[0].text);
+      assert.ok(!status.enabled && !status.full);
+    } finally {
+      await disabled.close(true);
+    }
   } finally {
     releaseList?.();
     await replacement?.close();

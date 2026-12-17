@@ -63,7 +63,7 @@ Clients connected to the starter can add npm or Python packages and run their co
 
 Call `logs({})` for the profile's log folder and the 10 latest events across launcher processes. Use `logs({"hours":24,"limit":100})` for the last day. Pass `nextBefore` as `before` with the same time range to read older events.
 
-Each process appends JSONL summaries under `%TEMP%\mcphub-stdio\logs\<profile hash>`. Set `MCPHUB_STDIO_LOG=off` to disable recording or `full` to also save environment variables and MCP messages in local trace files. These can contain private data and secrets despite field masking. Delete traces after troubleshooting.
+By default, each launcher writes JSONL summaries and full traces under `%TEMP%\mcphub-stdio\logs\<profile hash>`. Traces include environment variables and MCP messages and may contain private data or secrets despite field masking. Set `MCPHUB_STDIO_LOG=summary` to record only summaries or `MCPHUB_STDIO_LOG=off` to disable recording. Delete traces after troubleshooting.
 
 ## Build
 

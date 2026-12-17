@@ -33,7 +33,7 @@ pub fn start(profile: &Path) {
         .join("mcphub-stdio")
         .join("logs")
         .join(&hash[..16]);
-    let mode = env::var("MCPHUB_STDIO_LOG").unwrap_or_default();
+    let mode = env::var("MCPHUB_STDIO_LOG").unwrap_or_else(|_| "full".into());
     let stem = format!("{}_{}", std::process::id(), now.strftime("%Y%m%d%H%M%S"));
     let files = (|| {
         if mode == "off" {
