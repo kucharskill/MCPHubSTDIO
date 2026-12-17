@@ -364,7 +364,7 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
     assert.deepEqual((await a.request('tools/list')).tools.map(tool => tool.name), starterTools);
     assert.deepEqual((await b.request('tools/list')).tools.map(tool => tool.name), starterTools);
     await writeFile(join(dir, 'sources.json'), JSON.stringify({
-      fixture: { type: 'stdio', command: process.execPath, args: [fileURLToPath(new URL('./fixture.mjs', import.meta.url))] },
+      fixture: { type: 'stdio', env: { KEEP_ME: 'original' }, command: process.execPath, args: [fileURLToPath(new URL('./fixture.mjs', import.meta.url))] },
     }));
     const added = await a.call('add_mcp_as_integration', { server: 'echo', source: 'local:fixture', description: 'Legacy echo' }, 150000);
     assert.equal(added.isError, false, JSON.stringify(added));
@@ -396,11 +396,20 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
 
     const refreshed = await b.call('reload_integration', { server: 'echo' }, 150000);
     assert.equal(refreshed.isError, false, JSON.stringify(refreshed));
+    assert.equal(refreshed.structuredContent.liveTools, 2);
+    const updated = JSON.parse(await readFile(join(dir, 'mcp_settings.json'), 'utf8')).mcpServers.echo;
+    assert.ok(updated.env.MCPHUB_RELOAD_ID);
+    delete updated.env.MCPHUB_RELOAD_ID;
+    assert.deepEqual(updated, settings.mcpServers.echo);
+    const fresh = await b.call('get_tools', { tools: ['echo.fresh'] });
+    assert.equal(fresh.structuredContent.tools[0].name, 'echo.fresh');
     const removed = await b.call('remove_integration', { server: 'echo' });
     assert.equal(removed.structuredContent.status, 'removed', JSON.stringify(removed));
   } finally {
     await a.close();
     await b.close();
+    // Let MCPHub finish its asynchronous child cleanup before taskkill walks the tree.
+    await delay(1000);
     const currentPid = hubPid(port);
     if (currentPid && (!pid || currentPid === pid)) {
       const credentials = JSON.parse(await readFile(join(dir, 'credentials.json'), 'utf8'));

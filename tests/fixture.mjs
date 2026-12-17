@@ -18,7 +18,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       serverInfo: { name: 'legacy-fixture', version: '1.0.0' },
       capabilities: { tools: {} },
     },
-    'tools/list': { tools: [tool] },
+    'tools/list': { tools: process.env.MCPHUB_RELOAD_ID ? [tool, { ...tool, name: 'fresh' }] : [tool] },
     'tools/call': {
       content: [{ type: 'text', text: params?.arguments?.text ?? '' }],
       structuredContent: { echo: params?.arguments?.text },

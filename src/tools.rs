@@ -432,7 +432,34 @@ impl Gateway {
                 let target: Target = parse(params.arguments)?;
                 let server = server_name(&target.server)?;
                 self.hub.ready().await?;
-                catalog::reload(&self.hub, server).await?;
+                let mut config = self
+                    .hub
+                    .profile
+                    .servers()
+                    .map_err(|e| e.to_string())?
+                    .remove(server)
+                    .ok_or("The requested MCP is missing or disabled")?;
+                if config["startOnDemand"] == true
+                    && config["command"].is_string()
+                    && (config["type"].is_null() || config["type"] == "stdio")
+                {
+                    // MCPHub restores the previous tool snapshot on a plain on-demand
+                    // reconnect. Change the launch fingerprint so it discovers tools again.
+                    if !config["env"].is_null() && !config["env"].is_object() {
+                        return Err("Invalid integration environment".into());
+                    }
+                    config["env"]["MCPHUB_RELOAD_ID"] = json!(Uuid::new_v4().to_string());
+                    self.hub
+                        .api(
+                            Method::PUT,
+                            &format!("/api/servers/{server}"),
+                            Some(json!({"config":config})),
+                            catalog::HTTP_TIMEOUT,
+                        )
+                        .await?;
+                } else {
+                    catalog::reload(&self.hub, server).await?;
+                }
                 self.verify_change(server, "reloaded").await
             }
             "remove_integration" => {
