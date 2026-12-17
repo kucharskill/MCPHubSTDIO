@@ -39,6 +39,8 @@ struct Operation {
     timeout_ms: Option<u64>,
     #[serde(default)]
     native: bool,
+    #[serde(default)]
+    include_command_line: bool,
     cache_ttl_sec: Option<u64>,
 }
 
@@ -124,6 +126,18 @@ impl Entry {
             _ => (),
         }
         let args = &op.args;
+        let all_args = || args.iter().chain(input.args.iter().flatten());
+        let response = |mut result: Value| {
+            if op.include_command_line {
+                let line = std::iter::once(&op.command)
+                    .chain(all_args())
+                    .map(|s| display_arg(s))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                result["commandLine"] = Value::String(line);
+            }
+            reply(result)
+        };
         let ttl = op.cache_ttl_sec.unwrap_or_default();
         let cwd = input
             .cwd
@@ -171,15 +185,14 @@ impl Entry {
                 json!({"event":if hit.is_some(){"cache.hit"}else{"cache.miss"},"tool":full,"key":key,"ageSec":age,"ttlSec":ttl}),
             );
             if let Some(result) = hit {
-                return Ok(reply(result));
+                return Ok(response(result));
             }
             cache = Some(path);
         }
         let (exe, base) = executable(&op.command)?;
         let mut command = CommandWrap::with_new(exe, |c| {
             c.args(base)
-                .args(args)
-                .args(input.args.iter().flatten())
+                .args(all_args())
                 .current_dir(cwd)
                 .envs(&op.env)
                 .envs(&input.env)
@@ -236,7 +249,19 @@ impl Entry {
         {
             record(json!({"event":"cache.error","tool":full,"error":e.to_string()}));
         }
-        Ok(reply(result))
+        Ok(response(result))
+    }
+}
+
+fn display_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./:@+".contains(&b))
+    {
+        arg.to_owned()
+    } else {
+        format!("'{}'", arg.replace('\'', "''"))
     }
 }
 
