@@ -1,7 +1,11 @@
 mod catalog;
 mod hub;
+#[cfg(windows)]
+mod install_cleanup;
 mod profile;
 mod tools;
+#[cfg(windows)]
+mod update;
 
 use hub::Hub;
 use profile::Profile;
@@ -66,6 +70,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         hub.launch().await.map_err(io::Error::other)?;
         return Ok(());
     }
+    #[cfg(windows)]
+    let _update = update::start();
     let background = hub.clone();
     tokio::spawn(async move {
         if let Err(error) = background.ready().await {

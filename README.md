@@ -12,7 +12,11 @@ Install from PowerShell on Windows x64 with Node.js 22 or later and `npx` on PAT
 irm https://raw.githubusercontent.com/kucharskill/MCPHubSTDIO/main/install.ps1 | iex
 ```
 
-Run the same command to update the starter. MCPHub resolves its latest npm version whenever the shared hub starts.
+The installed starter checks GitHub Releases in the background at startup, at most once every 10 minutes per installation. It skips checks for the first 10 minutes after installation. New processes use the updated executable. Run the same command to update immediately or reinstall.
+
+For local builds, place `mcphub-stdio.json` beside the executable with `{"updatePath":"C:/build/mcphub-stdio.exe"}`. Each startup checks that file instead of GitHub.
+
+MCPHub resolves its latest npm version whenever the shared hub starts.
 
 In Codex, point one stdio MCP entry at the installed executable under your Windows profile.
 

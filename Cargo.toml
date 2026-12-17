@@ -16,6 +16,9 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["rt", "macros", "process", "io-std", "io-util", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinHttp"] }
+
 [profile.release]
 opt-level = "s"
 lto = true
