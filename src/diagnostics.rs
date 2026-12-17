@@ -1,4 +1,5 @@
 use jiff::Timestamp;
+use rmcp::model::JsonObject;
 use rmcp::{
     RoleServer,
     service::{RxJsonRpcMessage, TxJsonRpcMessage},
@@ -134,6 +135,8 @@ pub struct Query {
     limit: Option<usize>,
     hours: Option<u32>,
     before: Option<String>,
+    prefix: Option<String>,
+    tool: Option<String>,
 }
 
 pub async fn read(query: Query) -> Result<String, String> {
@@ -152,11 +155,18 @@ fn recent(log: &Log, q: Query) -> Result<String, String> {
         .hours
         .map(|h| Timestamp::now().as_second() - i64::from(h) * 3600);
     let mut rows = BTreeMap::new();
-    if log.folder.exists() {
-        for file in fs::read_dir(&log.folder)
-            .map_err(|e| e.to_string())?
-            .flatten()
-        {
+    let mut dirs = vec![log.folder.clone()];
+    while let Some(dir) = dirs.pop() {
+        if !dir.exists() {
+            continue;
+        }
+        for file in fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
+            if file.file_type().is_ok_and(|t| t.is_dir()) {
+                if !file.path().is_symlink() {
+                    dirs.push(file.path())
+                }
+                continue;
+            }
             let name = file.file_name().to_string_lossy().into_owned();
             let Some((pid, date)) = name.strip_suffix(".jsonl").and_then(|s| s.split_once('_'))
             else {
@@ -169,7 +179,12 @@ fn recent(log: &Log, q: Query) -> Result<String, String> {
             {
                 continue;
             }
-            let Ok(f) = File::open(file.path()) else {
+            let path = file.path();
+            let name = path
+                .strip_prefix(&log.folder)
+                .unwrap_or(&path)
+                .to_string_lossy();
+            let Ok(f) = File::open(&path) else {
                 continue;
             };
             if let Some(min) = cutoff
@@ -183,6 +198,9 @@ fn recent(log: &Log, q: Query) -> Result<String, String> {
                 let Ok(mut row) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
+                if !q.matches(&row) {
+                    continue;
+                }
                 let Some(time) = row["time"].as_str() else {
                     continue;
                 };
@@ -231,7 +249,26 @@ fn size(message: &impl serde::Serialize) -> usize {
     n.0
 }
 
-pub struct Logged<T>(T, HashMap<String, (Instant, String)>);
+impl Query {
+    fn matches(&self, row: &Value) -> bool {
+        fn strings(v: &Value) -> impl Iterator<Item = &str> {
+            v.as_str()
+                .into_iter()
+                .chain(v.as_array().into_iter().flatten().filter_map(Value::as_str))
+        }
+        let names = || strings(&row["tool"]).chain(strings(&row["tools"]));
+        self.tool
+            .as_ref()
+            .is_none_or(|t| names().any(|name| name == t))
+            && self.prefix.as_ref().is_none_or(|p| {
+                row["server"] == *p
+                    || strings(&row["prefix"]).any(|s| s == p)
+                    || names()
+                        .any(|name| name.split_once('.').is_some_and(|(prefix, _)| prefix == p))
+            })
+    }
+}
+pub struct Logged<T>(T, HashMap<String, (Instant, String, JsonObject)>);
 impl<T> Logged<T> {
     pub fn new(inner: T) -> Self {
         Self(inner, HashMap::new())
@@ -245,25 +282,35 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for Logged<T> {
         if let Ok(v) = serde_json::to_value(&message) {
             let id = &v["id"];
             let method = &v["method"];
-            let label = v
-                .pointer("/params/arguments/tool")
-                .or_else(|| v.pointer("/params/name"))
-                .unwrap_or(method)
-                .as_str()
-                .unwrap_or("")
-                .to_owned();
+            let args = &v["params"]["arguments"];
+            let name = v.pointer("/params/name").unwrap_or(method);
+            let label = if name == "call" {
+                args.get("tool").unwrap_or(name)
+            } else {
+                name
+            }
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+            let mut tags = JsonObject::new();
+            for field in ["prefix", "server", "tools"] {
+                if let Some(value) = args.get(field) {
+                    tags.insert(field.into(), value.clone());
+                }
+            }
             if method.is_string() && !id.is_null() {
-                self.1
-                    .insert(id.to_string(), (Instant::now(), label.clone()));
+                self.1.insert(
+                    id.to_string(),
+                    (Instant::now(), label.clone(), tags.clone()),
+                );
             }
             if method == "notifications/cancelled" {
                 self.1.remove(&v["params"]["requestId"].to_string());
             }
             if label != "logs" {
-                event(
-                    json!({"event":if id.is_null(){"notification"}else{"request"},"id":id,"method":method,"tool":label,"requestBytes":size(&message)}),
-                    || v,
-                );
+                let mut row = json!({"event":if id.is_null(){"notification"}else{"request"},"id":id,"method":method,"tool":label,"requestBytes":size(&message)});
+                row.as_object_mut().unwrap().extend(tags);
+                event(row, || v);
             }
         }
         Some(message)
@@ -282,14 +329,15 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for Logged<T> {
             _ => (None, false),
         };
         let pending = id.and_then(|id| self.1.remove(&json!(id).to_string()));
-        let label = pending.as_ref().map(|(_, label)| label.as_str());
+        let label = pending.as_ref().map(|(_, label, _)| label.as_str());
         if label != Some("logs") {
-            event(
-                json!({"event":if id.is_some()||failed{"response"}else{"outgoing"},
-                "id":id,"tool":label,"durationMs":pending.as_ref().map(|(t,_)|t.elapsed().as_millis()),
-                "responseBytes":size(&message),"isError":failed}),
-                || serde_json::to_value(&message).unwrap_or_default(),
-            );
+            let mut row = json!({"event":if id.is_some()||failed{"response"}else{"outgoing"},
+                "id":id,"tool":label,"durationMs":pending.as_ref().map(|(t,_,_)|t.elapsed().as_millis()),
+                "responseBytes":size(&message),"isError":failed});
+            if let Some((_, _, tags)) = pending {
+                row.as_object_mut().unwrap().extend(tags);
+            }
+            event(row, || serde_json::to_value(&message).unwrap_or_default());
         }
         self.0.send(message)
     }

@@ -86,6 +86,7 @@ function client(dir, port, overrides = {}, base = { ...env, MCPHUB_STDIO_LOG: 's
   };
   return {
     request,
+    cancelLast() { send("notifications/cancelled", {requestId:sequence}); },
     async open(protocol = modern) {
       version = protocol;
       if (protocol === modern) {
@@ -455,5 +456,116 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
       }).catch(() => null);
       if (owned?.ok) execFileSync('taskkill.exe', ['/pid', String(currentPid), '/t', '/f'], { windowsHide: true });
     }
+  }
+});
+test('CLI inventory, execution, cache, cancellation and scoped diagnostics', async () => {
+  const dir = await profile();
+  const server = createServer((req, res) => res.writeHead(200, {
+    'Content-Type': 'application/json',
+  }).end(JSON.stringify({status:'ready'})));
+  const port = await listen(server);
+  const c = client(dir, port);
+  const file = join(dir, 'cli_settings.json');
+  const js = join(dir, 'echo script.cjs');
+  await writeFile(js, `
+    const fs = require('node:fs');
+    if(process.argv[2]==='slow'){
+      const child=require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],{stdio:'ignore'});
+      if(process.env.MARKER)fs.writeFileSync(process.env.MARKER,JSON.stringify([process.pid,child.pid]));
+      setTimeout(()=>{},30000);
+    }
+    if(process.argv[2]==='fail') {console.error('test error');process.exitCode=2}
+    console.log(JSON.stringify({pid:process.pid,cwd:process.cwd(),input:fs.readFileSync(0,'utf8'),
+      args:process.argv.slice(2),test:process.env.CLI_TEST}));
+  `);
+  const config = {
+    example: { description:'Local example', command:process.execPath, args:[js], nativeCli:true,
+      env:{CLI_TEST:'default'}, commands:{
+        help:{description:'Usage',args:['--help'],cacheTtlSec:60},
+        fail:{description:'Fail',args:['fail'],cacheTtlSec:60},
+        slow:{description:'Timeout',args:['slow']},
+      }},
+    other: {description:'Other',command:process.execPath,commands:{version:{description:'Version',args:['--version']}}},
+  };
+  const exec = (tool, args={}) => c.call('call', {tool,arguments:args});
+  const data = result => {
+    assert.equal(result.isError,false,JSON.stringify(result));
+    return JSON.parse(result.content[0].text);
+  };
+  const echo = async (...args)=>JSON.parse(data(await exec(...args)).stdout);
+  try {
+    await writeFile(file, JSON.stringify(config));
+    await c.open();
+    assert.match((await c.call('get_tools')).content[0].text,/example.*Local example/);
+    const list=await c.call('get_tools',{prefix:['example','other']});
+    assert.match(list.content[0].text,/example.native_cli/);
+    assert.doesNotMatch(list.content[0].text,/other.native_cli/);
+    const names=['example.help','example.native_cli'];
+    const defs=(await c.call('get_tools',{tools:names})).structuredContent.tools;
+    assert.deepEqual(defs.map(t=>t.inputSchema.required),[[],['args']]);
+    const first=await echo('example.help');
+    assert.equal(first.test,'default');
+    assert.deepEqual(first.args,['--help']);
+    assert.deepEqual(await echo('example.help',{timeoutMs:8000}),first);
+    const changed=await echo('example.help',{env:{CLI_TEST:'changed'},stdin:'abc',cwd:dir});
+    assert.equal(changed.input,'abc');
+    assert.equal(changed.cwd,dir);
+    assert.equal(changed.test,'changed');
+    const args=['--help','a b','a&b','%PATH%','"quotes"'];
+    assert.deepEqual((await echo('example.native_cli',{args})).args,args);
+    await echo('example.native_cli',{args});
+    assert.match(data(await exec('other.version')).stdout,/^v/);
+    for(const [name,input] of [['other.native_cli',{args}],['example.help',{args}],['example.native_cli',{}],['example.help',{cwd:'.'}]]){
+      assert.equal((await exec(name,input)).isError,true);
+    }
+    for(let i=0;i<2;i++){
+      const failure=await exec('example.fail');
+      assert.equal(failure.isError,true);
+      assert.equal(JSON.parse(failure.content[0].text).exitCode,2);
+    }
+    assert.match((await exec('example.slow',{timeoutMs:250})).content[0].text,/timed out/);
+    const logs=async query=>data(await c.call('logs',{limit:100,...query})).events;
+    const scoped=await logs({prefix:'example'});
+    assert.equal(scoped.filter(e=>e.event==='cache.hit').length,1);
+    assert.equal(scoped.filter(e=>e.tool==='example.fail'&&e.event==='cli.start').length,2);
+    assert.ok(!scoped.some(e=>e.tool?.startsWith('other.')));
+    const [slow]=scoped.filter(e=>e.event==='cli.start'&&e.tool==='example.slow');
+    assert.throws(()=>process.kill(slow.childPid,0),{code:'ESRCH'});
+    const native=await logs({tool:'example.native_cli'});
+    assert.deepEqual(await logs({tool:'example.native_cli'}),native);
+    assert.equal(native.filter(e=>e.event==='cli.start').length,2);
+    assert.ok(native.some(e=>e.event==='response' && e.tools?.includes('example.native_cli')));
+    assert.deepEqual(await logs({prefix:'exam'}),[]);
+    assert.equal((await logs({prefix:'other',limit:1}))[0].tool,'other.native_cli');
+    const marker=join(dir,'started.json');
+    const pending=exec('example.slow',{env:{MARKER:marker}}).catch(()=>{});
+    await eventually(()=>existsSync(marker));
+    const tree=JSON.parse(await readFile(marker,'utf8'));
+    c.cancelLast();
+    await eventually(()=>tree.every(pid=>{
+      try{process.kill(pid,0);return false}catch(e){return e.code==='ESRCH'}
+    }));
+    await pending;
+    const nested=join(data(await c.call('logs')).folder,'history');
+    await mkdir(nested);
+    await writeFile(join(nested,'123_20260101010101.jsonl'),JSON.stringify({time:new Date().toISOString(),tool:'archived.tool'})+'\n');
+    assert.equal((await logs({prefix:'archived'})).length,1);
+    config.example.commands.help.cacheTtlSec=1;
+    await writeFile(file,JSON.stringify(config));
+    await delay(1050);
+    assert.notEqual((await echo('example.help')).pid,first.pid);
+    config.example.commands.help.args=['--version'];
+    await writeFile(file, JSON.stringify(config));
+    assert.deepEqual((await echo('example.help')).args,['--version']);
+    const settings=join(dir,'mcp_settings.json');
+    const cfg=JSON.parse(await readFile(settings,'utf8'));
+    cfg.mcpServers.example={enabled:false};
+    await writeFile(settings,JSON.stringify(cfg));
+    assert.equal((await exec('example.help')).isError,true);
+    assert.doesNotMatch((await c.call('get_tools')).content[0].text,/Local example/);
+  } finally {
+    await c.close(true);
+    server.closeAllConnections();
+    server.close();
   }
 });

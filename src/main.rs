@@ -1,4 +1,5 @@
 mod catalog;
+mod cli;
 mod diagnostics;
 mod hub;
 #[cfg(windows)]

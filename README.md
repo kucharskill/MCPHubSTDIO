@@ -59,9 +59,33 @@ To register an MCP with custom process arguments or credentials, define an alias
 
 Clients connected to the starter can add npm or Python packages and run their code as the current Windows user. Use packages you trust.
 
+## CLI Hub
+
+Add local commands in `cli_settings.json` beside `mcp_settings.json`. The launcher reads the file on each lookup. Existing MCP registrations reserve their prefixes, including disabled ones.
+
+```json
+{
+  "node-info": {
+    "description": "Check the local Node.js installation",
+    "command": "node",
+    "commands": {
+      "version": { "description": "Show the Node.js version", "args": ["--version"], "cacheTtlSec": 600 },
+      "help": { "description": "Show Node.js help", "args": ["--help"] }
+    }
+  }
+}
+```
+
+Use `get_tools({"prefix":"node-info"})` to see the commands. Call `call({"tool":"node-info.version"})` to get JSON text with `exitCode`, `stdout` and `stderr`. A successful call returns exit code 0 and a version such as `v24.22.0`. A nonzero exit sets `isError`.
+
+- Set integration-level `args` for fixed leading arguments, for example a script path for Node.js or `["-y","--prefer-online","your-package@latest"]` for `npx`. On Windows, use Node.js with bundled npm on PATH. Pass each argument as a separate string.
+- Enable `"nativeCli": true` only for trusted clients. This exposes `prefix.native_cli` with a required `args` array. It always runs live. Interpreters, package runners and environment overrides can execute arbitrary code as your user.
+- Set an absolute `cwd`, string-valued `env` map and `timeoutMs` on the integration or override them per call. Calls also accept UTF-8 `stdin`. The default timeout is 120,000 ms and the maximum is 7,400,000 ms. Output is limited to 4 MiB per stream. Use files for binary output.
+- Only named commands with positive `cacheTtlSec` cache successful results. Reserve this for stable, read-only output. The profile's `cli-cache` key includes the command, arguments, working directory, explicit environment and stdin. Timeouts, inherited environment changes and binary updates do not invalidate cached results.
+
 ## Diagnostics
 
-Call `logs({})` for the profile's log folder and the 10 latest events across launcher processes. Use `logs({"hours":24,"limit":100})` for the last day. Pass `nextBefore` as `before` with the same time range to read older events.
+Call `logs({})` for the profile's log folder and the 10 latest events across launcher processes. Use `logs({"hours":24,"limit":100})` for the last day. Filter by exact integration with `logs({"prefix":"node-info"})` or by command with `logs({"tool":"node-info.version"})`. The launcher searches summary files in the profile log folder and its subfolders. Pass `nextBefore` as `before` with the same time range to read older events.
 
 By default, each launcher writes JSONL summaries and full traces under `%TEMP%\mcphub-stdio\logs\<profile hash>`. Traces include environment variables and MCP messages and may contain private data or secrets despite field masking. Set `MCPHUB_STDIO_LOG=summary` to record only summaries or `MCPHUB_STDIO_LOG=off` to disable recording. Delete traces after troubleshooting.
 
