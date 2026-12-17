@@ -80,6 +80,7 @@ Use `get_tools({"prefix":"node-info"})` to see the commands. Call `call({"tool":
 
 - Set integration-level `args` for fixed leading arguments, for example a script path for Node.js or `["-y","--prefer-online","your-package@latest"]` for `npx`. On Windows, use Node.js with bundled npm on PATH. Pass each argument as a separate string.
 - Enable `"nativeCli": true` only for trusted clients. This exposes `prefix.native_cli` with a required `args` array. It always runs live. Interpreters, package runners and environment overrides can execute arbitrary code as your user.
+- For a package with several programs, set `"nativeCli": {"description":"Run FFmpeg","args":["ffmpeg"]}` and add `"ffprobe_native_cli": {"description":"Run FFprobe","args":["ffprobe"],"native":true}` inside `commands`. Both append the caller’s `args` after the fixed arguments and always run live.
 - Set an absolute `cwd`, string-valued `env` map and `timeoutMs` on the integration or override them per call. Calls also accept UTF-8 `stdin`. The default timeout is 120,000 ms and the maximum is 7,400,000 ms. Output is limited to 4 MiB per stream. Use files for binary output.
 - Only named commands with positive `cacheTtlSec` cache successful results. Reserve this for stable, read-only output. The profile's `cli-cache` key includes the command, arguments, working directory, explicit environment and stdin. Timeouts, inherited environment changes and binary updates do not invalidate cached results.
 

@@ -29,7 +29,7 @@ pub struct Entry {
     env: BTreeMap<String, String>,
     timeout_ms: Option<u64>,
     #[serde(default)]
-    native_cli: bool,
+    native_cli: Option<Native>,
     #[serde(default)]
     commands: BTreeMap<String, Operation>,
 }
@@ -38,7 +38,35 @@ pub struct Entry {
 struct Operation {
     description: String,
     args: Vec<String>,
+    #[serde(default)]
+    native: bool,
     cache_ttl_sec: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Native {
+    Enabled(bool),
+    Custom {
+        description: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
+}
+impl Native {
+    fn operation(self) -> Option<Operation> {
+        let (description,args)=match self {
+            Self::Enabled(false)=>return None,
+            Self::Enabled(true)=>("Run the configured CLI with additional arguments, one string per argument. Always runs live.".into(),vec![]),
+            Self::Custom{description,args}=>(description,args)
+        };
+        Some(Operation {
+            description,
+            args,
+            native: true,
+            cache_ttl_sec: None,
+        })
+    }
 }
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -62,15 +90,25 @@ pub fn registry(profile: &Profile) -> Result<BTreeMap<String, Entry>, String> {
         return Err("Invalid MCP settings".into());
     }
     entries.retain(|name, _| settings["mcpServers"].get(name).is_none());
-    for (prefix, entry) in &entries {
+    for (prefix, entry) in &mut entries {
         server_name(prefix)?;
-        if entry.command.trim().is_empty()
-            || (!entry.native_cli && entry.commands.is_empty())
-            || entry.commands.contains_key("native_cli")
-        {
+        if entry.commands.contains_key("native_cli") {
+            return Err(format!("Use nativeCli for {prefix}.native_cli"));
+        }
+        if let Some(native) = entry.native_cli.take().and_then(Native::operation) {
+            entry.commands.insert("native_cli".into(), native);
+        }
+        if entry.command.trim().is_empty() || entry.commands.is_empty() {
             return Err(format!("Invalid CLI definition for {prefix}"));
         }
-        for name in entry.commands.keys() {
+        for (name, op) in &entry.commands {
+            if op.description.trim().is_empty()
+                || (op.native && op.cache_ttl_sec.unwrap_or_default() > 0)
+            {
+                return Err(format!(
+                    "Provide a description and omit cache TTL for native commands: {prefix}.{name}"
+                ));
+            }
             server_name(name)?;
         }
     }
@@ -79,22 +117,25 @@ pub fn registry(profile: &Profile) -> Result<BTreeMap<String, Entry>, String> {
 
 impl Entry {
     pub fn tools(&self) -> Vec<Tool> {
-        let mut props = json!({
+        let props = json!({
             "cwd":{"type":"string","description":"Absolute working directory"},
             "env":{"type":"object","additionalProperties":{"type":"string"}},
             "stdin":{"type":"string"},
             "timeoutMs":{"type":"integer","minimum":1,"maximum":7400000}
         });
-        let mut tools: Vec<_> = self
-            .commands
+        self.commands
             .iter()
-            .map(|(name, op)| tool(name.clone(), &op.description, props.clone(), &[]))
-            .collect();
-        if self.native_cli {
-            props["args"] = json!({"type":"array","items":{"type":"string"}});
-            tools.push(tool("native_cli","Run the configured CLI with additional arguments, one string per argument. Always runs live.",props,&["args"]));
-        }
-        tools
+            .map(|(name, op)| {
+                let mut fields = props.clone();
+                let required: &[&str] = if op.native {
+                    fields["args"] = json!({"type":"array","items":{"type":"string"}});
+                    &["args"]
+                } else {
+                    &[]
+                };
+                tool(name.clone(), &op.description, fields, required)
+            })
+            .collect()
     }
 
     pub async fn run(
@@ -106,15 +147,14 @@ impl Entry {
     ) -> Result<CallToolResponse, String> {
         let input: Input = serde_json::from_value(Value::Object(arguments))
             .map_err(|e| format!("Invalid CLI arguments: {e}"))?;
-        let (args, ttl) = if name == "native_cli" && self.native_cli {
-            (input.args.as_ref().ok_or("native_cli requires args")?, 0)
-        } else {
-            let op = self.commands.get(name).ok_or("Unknown CLI operation")?;
-            if input.args.is_some() {
-                return Err("Use native_cli for custom args".into());
-            }
-            (&op.args, op.cache_ttl_sec.unwrap_or(0))
-        };
+        let op = self.commands.get(name).ok_or("Unknown CLI operation")?;
+        match (op.native, input.args.is_some()) {
+            (true, false) => return Err(format!("{full} requires args")),
+            (false, true) => return Err(format!("{full} takes fixed arguments")),
+            _ => (),
+        }
+        let args = &op.args;
+        let ttl = op.cache_ttl_sec.unwrap_or_default();
         let cwd = input
             .cwd
             .as_ref()
@@ -171,6 +211,7 @@ impl Entry {
             c.args(base)
                 .args(&self.args)
                 .args(args)
+                .args(input.args.iter().flatten())
                 .current_dir(cwd)
                 .envs(&self.env)
                 .envs(&input.env)
