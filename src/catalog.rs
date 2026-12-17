@@ -303,10 +303,11 @@ pub async fn get(
         .map_err(|e| e.to_string())?;
     let path = hub.profile.dir.join("catalog").join(format!("{key}.json"));
     let cached = read_json::<Entry>(&path).ok();
-    if hub.verified()
-        && let Some(entry) = &cached
-        && fresh(entry)
-    {
+    let hit = cached.as_ref().filter(|e| hub.verified() && fresh(e));
+    crate::diagnostics::record(
+        serde_json::json!({"event":if hit.is_some() {"cache.hit"}else{"cache.miss"},"server":server,"key":key,"ageMs":cached.as_ref().map(|e|now().saturating_sub(e.updated)),"ttlMs":cached.as_ref().and_then(|e|e.catalog.ttl_ms).unwrap_or(u64::MAX).min(REFRESH_MAX_AGE.as_millis() as u64)}),
+    );
+    if let Some(entry) = hit {
         return Ok((entry.catalog.tools.clone(), "cache"));
     }
     let previous = cached.as_ref().map(|entry| entry.updated);

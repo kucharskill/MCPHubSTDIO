@@ -59,6 +59,12 @@ To register an MCP with custom process arguments or credentials, define an alias
 
 Clients connected to the starter can add npm or Python packages and run their code as the current Windows user. Use packages you trust.
 
+## Diagnostics
+
+Call `logs({})` for the profile's log folder and the 10 latest events across launcher processes. Use `logs({"hours":24,"limit":100})` for the last day. Pass `nextBefore` as `before` with the same time range to read older events.
+
+Each process appends JSONL summaries under `%TEMP%\mcphub-stdio\logs\<profile hash>`. Set `MCPHUB_STDIO_LOG=off` to disable recording or `full` to also save environment variables and MCP messages in local trace files. These can contain private data and secrets despite field masking. Delete traces after troubleshooting.
+
 ## Build
 
 ```powershell

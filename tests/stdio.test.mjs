@@ -23,6 +23,7 @@ const starterTools = [
   'add_mcp_as_integration',
   'reload_integration',
   'remove_integration',
+  'logs',
 ];
 const testRoot = resolve(process.env.HUB_TEST_ROOT ?? '.tmp/test');
 const env = { ...process.env, npm_config_cache: resolve(process.env.HUB_NPM_CACHE ?? '.tmp/npm') };
@@ -45,7 +46,7 @@ async function eventually(check, limit = 5000) {
 
 function client(dir, port, overrides = {}) {
   const args = ['--profile-dir', dir, '--port', String(port)];
-  const child = spawn(binary, args, { env: { ...env, ...overrides }, windowsHide: true });
+  const child = spawn(binary, args, { env: { ...env, TEMP:dir,TMP:dir,TMPDIR:dir, MCPHUB_STDIO_LOG:"summary", ...overrides }, windowsHide: true });
   const pending = new Map();
   let sequence = 0;
   let stderr = '';
@@ -192,7 +193,7 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     res.writeHead(202).end();
   });
   const port = await listen(server);
-  const c = client(dir, port);
+  const c = client(dir, port,{MCPHUB_STDIO_LOG:"full",FIXTURE_TOKEN:"never-log-fixture"});
   let replacement;
   try {
     await c.open();
@@ -217,6 +218,21 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     assert.match(tools[0].description, /response\.structuredContent\.tools/);
     const directory = await c.call('get_tools');
     assert.equal(directory.content[0].text, 'Available integration prefixes (2)\n[02] `catalog_only`\n[01] `echo`: Echo fixture');
+    const readLogs=async args=>JSON.parse((await c.call('logs', args)).content[0].text);
+    const page=await readLogs({hours:24,limit:2});
+    assert.equal(page.events.length,2);
+    assert.ok(page.full && page.nextBefore);
+    assert.equal(page.events[0].tool,'get_tools');
+    assert.ok(page.events[0].responseBytes>0);
+    assert.equal(page.events[0].id,page.events[1].id);
+    assert.ok(page.folder.startsWith(dir));
+    const older=await readLogs({before:page.nextBefore});
+    assert.ok(older.events.some(e=>e.event==='startup'));
+    assert.ok(!older.events.some(e=>e.tool==='logs'));
+    const trace=await readFile(join(page.folder,page.events[0].file.replace('.jsonl','.trace.jsonl')),'utf8');
+    assert.doesNotMatch(trace,/never-log-fixture/);
+    assert.match(trace,/FIXTURE_TOKEN/);
+    assert.equal((await c.call('logs',{limit:101})).isError,true);
     assert.deepEqual(Object.keys(tools[0].inputSchema.properties).sort(), ['prefix','tools']);
     for (const args of [
       {prefix:'echo',withArguments:true}, {tool:'echo.first'}, {prefix:[]}, {tools:[]},

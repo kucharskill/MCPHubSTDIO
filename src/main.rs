@@ -1,4 +1,5 @@
 mod catalog;
+mod diagnostics;
 mod hub;
 #[cfg(windows)]
 mod install_cleanup;
@@ -72,26 +73,38 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(windows)]
     let _update = update::start();
+    diagnostics::start(&hub.profile.dir);
     let background = hub.clone();
     tokio::spawn(async move {
         if let Err(error) = background.ready().await {
             eprintln!("MCPHub startup: {error}");
         }
     });
-    Gateway {
+    let gateway = Gateway {
         hub,
         session: Uuid::new_v4(),
+    };
+    let io = rmcp::transport::async_rw::AsyncRwTransport::new_server(
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+    );
+    if env::var("MCPHUB_STDIO_LOG").as_deref() == Ok("off") {
+        gateway.serve(io).await?.waiting().await?;
+    } else {
+        gateway
+            .serve(diagnostics::Logged::new(io))
+            .await?
+            .waiting()
+            .await?;
     }
-    .serve(rmcp::transport::stdio())
-    .await?
-    .waiting()
-    .await?;
     Ok(())
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    if let Err(error) = run().await {
+    let result = run().await;
+    diagnostics::record(serde_json::json!({"event":"shutdown","error":result.is_err()}));
+    if let Err(error) = result {
         eprintln!("mcphub-stdio: {error}");
         std::process::exit(1);
     }

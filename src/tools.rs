@@ -246,6 +246,7 @@ impl Gateway {
             tool("remove_integration", "Remove a registered integration from this hub profile.",
                 json!({"server":server}), &["server"])
                 .with_annotations(ToolAnnotations::new().destructive(true)),
+            tool("logs","Recent launcher events across this profile, newest first. For the last day use hours=24. Pass nextBefore as before for older events.",json!({"limit":{"type":"integer","minimum":1,"maximum":100,"default":10},"hours":{"type":"integer","minimum":1,"maximum":24},"before":{"type":"string"}}),&[]).with_annotations(ToolAnnotations::new().read_only(true)),
         ]
     }
 
@@ -352,6 +353,9 @@ impl Gateway {
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, String> {
         match params.name.as_ref() {
+            "logs" => crate::diagnostics::read(parse(params.arguments)?)
+                .await
+                .map(text),
             "get_tools" => {
                 if params.arguments.as_ref().is_none_or(JsonObject::is_empty) {
                     return Ok(text(self.inventory(true)));
