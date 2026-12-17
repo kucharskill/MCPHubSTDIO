@@ -478,14 +478,16 @@ test('CLI inventory, execution, cache, cancellation and scoped diagnostics', asy
     console.log(JSON.stringify({pid:process.pid,cwd:process.cwd(),input:fs.readFileSync(0,'utf8'),
       args:process.argv.slice(2),test:process.env.CLI_TEST}));
   `);
+  const fixture=(...args)=>({command:process.execPath,args:[js,...args]});
   const config = {
-    example: { description:'Local example', command:process.execPath, args:[js], nativeCli:true,
-      env:{CLI_TEST:'default'}, commands:{
-        help:{description:'Usage',args:['--help'],cacheTtlSec:60},
-        fail:{description:'Fail',args:['fail'],cacheTtlSec:60},
-        slow:{description:'Timeout',args:['slow']},
+    example: { description:'Local example', commands:{
+        native_cli:{description:'Run',...fixture(),native:true},
+        help:{description:'Usage',...fixture('--help'),env:{CLI_TEST:'default'},cacheTtlSec:60,timeoutMs:10000},
+        fail:{description:'Fail',...fixture('fail'),cacheTtlSec:60},
+        slow:{description:'Timeout',...fixture('slow')},
+        version:{description:'Version',command:'node',args:['--version']},
       }},
-    other: {description:'Other',command:process.execPath,commands:{version:{description:'Version',args:['--version']}}},
+    other: {description:'Other',commands:{version:{description:'Version',command:process.execPath,args:['--version']}}},
   };
   const exec = (tool, args={}) => c.call('call', {tool,arguments:args});
   const data = result => {
@@ -503,6 +505,8 @@ test('CLI inventory, execution, cache, cancellation and scoped diagnostics', asy
     const names=['example.help','example.native_cli'];
     const defs=(await c.call('get_tools',{tools:names})).structuredContent.tools;
     assert.deepEqual(defs.map(t=>t.inputSchema.required),[[],['args']]);
+    assert.deepEqual(defs.map(t=>t.inputSchema.properties.timeoutMs.default),[10000,7400000]);
+    assert.match(data(await exec('example.version')).stdout,/^v/);
     const first=await echo('example.help');
     assert.equal(first.test,'default');
     assert.deepEqual(first.args,['--help']);
@@ -526,6 +530,7 @@ test('CLI inventory, execution, cache, cancellation and scoped diagnostics', asy
     assert.match((await exec('example.slow',{timeoutMs:250})).content[0].text,/timed out/);
     const logs=async query=>data(await c.call('logs',{limit:100,...query})).events;
     const scoped=await logs({prefix:'example'});
+    assert.deepEqual(scoped.filter(e=>e.event==='cli.resolve'&&e.tool==='example.help').map(e=>e.timeoutMs).sort(),[10000,10000,8000]);
     assert.equal(scoped.filter(e=>e.event==='cache.hit').length,1);
     assert.equal(scoped.filter(e=>e.tool==='example.fail'&&e.event==='cli.start').length,2);
     assert.ok(!scoped.some(e=>e.tool?.startsWith('other.')));
@@ -554,11 +559,11 @@ test('CLI inventory, execution, cache, cancellation and scoped diagnostics', asy
     await writeFile(file,JSON.stringify(config));
     await delay(1050);
     assert.notEqual((await echo('example.help')).pid,first.pid);
-    config.example.commands.help.args=['--version'];
+    config.example.commands.help.args=[js,'--version'];
     await writeFile(file, JSON.stringify(config));
     assert.deepEqual((await echo('example.help')).args,['--version']);
-    config.example.nativeCli={description:'Run primary',args:['primary']};
-    config.example.commands.probe={description:'Run probe',args:['probe'],native:true};
+    config.example.commands.native_cli={description:'Run primary',...fixture('primary'),native:true};
+    config.example.commands.probe={description:'Run probe',...fixture('probe'),native:true};
     await writeFile(file,JSON.stringify(config));
     const both=['example.native_cli','example.probe'];
     const entries=(await c.call('get_tools',{tools:both})).structuredContent.tools;

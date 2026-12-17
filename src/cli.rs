@@ -17,10 +17,19 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
+const MAX_TIMEOUT_MS: u64 = 7_400_000;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Entry {
     pub description: String,
+    commands: BTreeMap<String, Operation>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Operation {
+    description: String,
     command: String,
     #[serde(default)]
     args: Vec<String>,
@@ -29,45 +38,10 @@ pub struct Entry {
     env: BTreeMap<String, String>,
     timeout_ms: Option<u64>,
     #[serde(default)]
-    native_cli: Option<Native>,
-    #[serde(default)]
-    commands: BTreeMap<String, Operation>,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Operation {
-    description: String,
-    args: Vec<String>,
-    #[serde(default)]
     native: bool,
     cache_ttl_sec: Option<u64>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-enum Native {
-    Enabled(bool),
-    Custom {
-        description: String,
-        #[serde(default)]
-        args: Vec<String>,
-    },
-}
-impl Native {
-    fn operation(self) -> Option<Operation> {
-        let (description,args)=match self {
-            Self::Enabled(false)=>return None,
-            Self::Enabled(true)=>("Run the configured CLI with additional arguments, one string per argument. Always runs live.".into(),vec![]),
-            Self::Custom{description,args}=>(description,args)
-        };
-        Some(Operation {
-            description,
-            args,
-            native: true,
-            cache_ttl_sec: None,
-        })
-    }
-}
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct Input {
@@ -90,24 +64,19 @@ pub fn registry(profile: &Profile) -> Result<BTreeMap<String, Entry>, String> {
         return Err("Invalid MCP settings".into());
     }
     entries.retain(|name, _| settings["mcpServers"].get(name).is_none());
-    for (prefix, entry) in &mut entries {
+    for (prefix, entry) in &entries {
         server_name(prefix)?;
-        if entry.commands.contains_key("native_cli") {
-            return Err(format!("Use nativeCli for {prefix}.native_cli"));
-        }
-        if let Some(native) = entry.native_cli.take().and_then(Native::operation) {
-            entry.commands.insert("native_cli".into(), native);
-        }
-        if entry.command.trim().is_empty() || entry.commands.is_empty() {
+        if entry.description.trim().is_empty() || entry.commands.is_empty() {
             return Err(format!("Invalid CLI definition for {prefix}"));
         }
         for (name, op) in &entry.commands {
-            if op.description.trim().is_empty()
-                || (op.native && op.cache_ttl_sec.unwrap_or_default() > 0)
-            {
+            if op.description.trim().is_empty() || op.command.trim().is_empty() {
                 return Err(format!(
-                    "Provide a description and omit cache TTL for native commands: {prefix}.{name}"
+                    "Missing description or executable for {prefix}.{name}"
                 ));
+            }
+            if op.native && op.cache_ttl_sec.unwrap_or_default() > 0 {
+                return Err(format!("Native commands cannot be cached: {prefix}.{name}"));
             }
             server_name(name)?;
         }
@@ -121,12 +90,13 @@ impl Entry {
             "cwd":{"type":"string","description":"Absolute working directory"},
             "env":{"type":"object","additionalProperties":{"type":"string"}},
             "stdin":{"type":"string"},
-            "timeoutMs":{"type":"integer","minimum":1,"maximum":7400000}
+            "timeoutMs":{"type":"integer","minimum":1,"maximum":MAX_TIMEOUT_MS}
         });
         self.commands
             .iter()
             .map(|(name, op)| {
                 let mut fields = props.clone();
+                fields["timeoutMs"]["default"] = json!(op.timeout_ms.unwrap_or(MAX_TIMEOUT_MS));
                 let required: &[&str] = if op.native {
                     fields["args"] = json!({"type":"array","items":{"type":"string"}});
                     &["args"]
@@ -158,18 +128,18 @@ impl Entry {
         let cwd = input
             .cwd
             .as_ref()
-            .or(self.cwd.as_ref())
+            .or(op.cwd.as_ref())
             .cloned()
             .or_else(|| env::current_dir().ok())
             .ok_or("No working directory")?;
         if !cwd.is_absolute() || !cwd.is_dir() {
             return Err("cwd must be an existing absolute directory".into());
         }
-        let timeout = input.timeout_ms.or(self.timeout_ms).unwrap_or(120000);
-        if !(1..=7400000).contains(&timeout) {
+        let timeout = input.timeout_ms.or(op.timeout_ms).unwrap_or(MAX_TIMEOUT_MS);
+        if !(1..=MAX_TIMEOUT_MS).contains(&timeout) {
             return Err("timeoutMs must be 1..7400000".into());
         }
-        record(json!({"event":"cli.resolve","tool":full,"ttlSec":ttl}));
+        record(json!({"event":"cli.resolve","tool":full,"ttlSec":ttl,"timeoutMs":timeout}));
         let mut cache = None;
         if ttl > 0 {
             let key = format!(
@@ -177,11 +147,10 @@ impl Entry {
                 Sha256::digest(
                     serde_json::to_vec(&(
                         full,
-                        &self.command,
-                        &self.args,
+                        &op.command,
                         args,
                         &cwd,
-                        &self.env,
+                        &op.env,
                         &input.env,
                         &input.stdin
                     ))
@@ -206,14 +175,13 @@ impl Entry {
             }
             cache = Some(path);
         }
-        let (exe, base) = executable(&self.command)?;
+        let (exe, base) = executable(&op.command)?;
         let mut command = CommandWrap::with_new(exe, |c| {
             c.args(base)
-                .args(&self.args)
                 .args(args)
                 .args(input.args.iter().flatten())
                 .current_dir(cwd)
-                .envs(&self.env)
+                .envs(&op.env)
                 .envs(&input.env)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
