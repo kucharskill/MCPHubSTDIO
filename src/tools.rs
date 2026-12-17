@@ -426,41 +426,15 @@ impl Gateway {
                         catalog::HTTP_TIMEOUT,
                     )
                     .await?;
-                self.verify_change(server, "added").await
+                let tools =
+                    catalog::verify_change(&self.hub, self.session, server, "added").await?;
+                self.change_result(server, "added", tools.len())
             }
             "reload_integration" => {
                 let target: Target = parse(params.arguments)?;
                 let server = server_name(&target.server)?;
-                self.hub.ready().await?;
-                let mut config = self
-                    .hub
-                    .profile
-                    .servers()
-                    .map_err(|e| e.to_string())?
-                    .remove(server)
-                    .ok_or("The requested MCP is missing or disabled")?;
-                if config["startOnDemand"] == true
-                    && config["command"].is_string()
-                    && (config["type"].is_null() || config["type"] == "stdio")
-                {
-                    // MCPHub restores the previous tool snapshot on a plain on-demand
-                    // reconnect. Change the launch fingerprint so it discovers tools again.
-                    if !config["env"].is_null() && !config["env"].is_object() {
-                        return Err("Invalid integration environment".into());
-                    }
-                    config["env"]["MCPHUB_RELOAD_ID"] = json!(Uuid::new_v4().to_string());
-                    self.hub
-                        .api(
-                            Method::PUT,
-                            &format!("/api/servers/{server}"),
-                            Some(json!({"config":config})),
-                            catalog::HTTP_TIMEOUT,
-                        )
-                        .await?;
-                } else {
-                    catalog::reload(&self.hub, server).await?;
-                }
-                self.verify_change(server, "reloaded").await
+                let tools = catalog::reload(&self.hub, self.session, server).await?;
+                self.change_result(server, "reloaded", tools.len())
             }
             "remove_integration" => {
                 let target: Target = parse(params.arguments)?;
@@ -482,17 +456,12 @@ impl Gateway {
         }
     }
 
-    async fn verify_change(&self, server: &str, status: &str) -> Result<CallToolResponse, String> {
-        let catalog = match catalog::live(&self.hub, self.session, server).await {
-            Ok(catalog) => catalog,
-            Err(error) => {
-                return Err(format!(
-                    "{server} was {status}, but live verification failed: {error}"
-                ));
-            }
-        };
-        let count = catalog.tools.len();
-        catalog::store(&self.hub, server, catalog)?;
+    fn change_result(
+        &self,
+        server: &str,
+        status: &str,
+        count: usize,
+    ) -> Result<CallToolResponse, String> {
         Ok(CallToolResponse::Complete(CallToolResult::structured(
             json!({
                 "server":server,"status":status,"liveTools":count,"directory":self.inventory(true)

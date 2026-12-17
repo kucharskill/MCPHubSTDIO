@@ -143,13 +143,23 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     if (req.url === '/api/servers') return reply({ success: true, data: [
       { name: 'catalog_only', status: 'disconnected', error: startupError },
     ] });
-    if (req.url === '/api/servers/catalog_only') return reply({
-      success: true, data: { status: emptyStatus, config: { startOnDemand: true }, tools: [] },
-    });
-    if (req.url === '/api/servers/catalog_only/reload' && req.method === 'POST') {
+    if (req.url === '/api/servers/catalog_only' && req.method === 'PUT') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const { config } = JSON.parse(Buffer.concat(chunks).toString());
+      const file = join(dir, 'mcp_settings.json');
+      const current = JSON.parse(await readFile(file, 'utf8'));
+      assert.ok(config.env.MCPHUB_RELOAD_ID);
+      assert.notEqual(config.env.MCPHUB_RELOAD_ID, current.mcpServers.catalog_only.env.MCPHUB_RELOAD_ID);
+      assert.equal(config.env.KEEP_ME, 'test');
+      current.mcpServers.catalog_only = config;
+      await writeFile(file, JSON.stringify(current));
       reloads++;
       return reply({ success: true });
     }
+    if (req.url === '/api/servers/catalog_only') return reply({
+      success: true, data: { status: emptyStatus, config: { startOnDemand: true }, tools: [] },
+    });
     if (req.method !== 'POST') return res.writeHead(405).end();
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -189,7 +199,7 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     const settings = join(dir, 'mcp_settings.json');
     const cfg = JSON.parse(await readFile(settings, 'utf8'));
     cfg.mcpServers.disabled = { enabled: false, description: 'Hidden fixture' };
-    cfg.mcpServers.catalog_only = {};
+    cfg.mcpServers.catalog_only = {command:'fixture', startOnDemand:true, env:{KEEP_ME:'test'}};
     cfg.mcpServers.echo = { description: 'Echo fixture' };
     await writeFile(settings, JSON.stringify(cfg));
     const before = Date.now();

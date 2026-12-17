@@ -192,7 +192,7 @@ async fn fetch_catalog(hub: &Hub, session: Uuid, server: &str) -> Result<Option<
     }
 }
 
-pub async fn live(hub: &Hub, session: Uuid, server: &str) -> Result<Catalog, String> {
+async fn live(hub: &Hub, session: Uuid, server: &str) -> Result<Catalog, String> {
     hub.ready().await?;
     timeout(HTTP_TIMEOUT, async {
         for delay in [0, 1, 3] {
@@ -209,15 +209,41 @@ pub async fn live(hub: &Hub, session: Uuid, server: &str) -> Result<Catalog, Str
     .map_err(|_| UNAVAILABLE.to_owned())?
 }
 
-pub async fn reload(hub: &Hub, server: &str) -> Result<(), String> {
-    hub.api(
-        Method::POST,
-        &format!("/api/servers/{server}/reload"),
-        Some(serde_json::json!({})),
-        HTTP_TIMEOUT,
-    )
-    .await?;
-    Ok(())
+pub async fn reload(hub: &Hub, session: Uuid, server: &str) -> Result<Vec<Tool>, String> {
+    hub.ready().await?;
+    let mut config = hub
+        .profile
+        .servers()
+        .map_err(|e| e.to_string())?
+        .remove(server)
+        .ok_or("The requested MCP is missing or disabled")?;
+    if config["startOnDemand"] == true
+        && config["command"].is_string()
+        && (config["type"].is_null() || config["type"] == "stdio")
+    {
+        // MCPHub restores the previous tool snapshot on a plain on-demand
+        // reconnect. Change the launch fingerprint so it discovers tools again.
+        if !config["env"].is_null() && !config["env"].is_object() {
+            return Err("Invalid integration environment".into());
+        }
+        config["env"]["MCPHUB_RELOAD_ID"] = serde_json::json!(Uuid::new_v4().to_string());
+        hub.api(
+            Method::PUT,
+            &format!("/api/servers/{server}"),
+            Some(serde_json::json!({"config":config})),
+            HTTP_TIMEOUT,
+        )
+        .await?;
+    } else {
+        hub.api(
+            Method::POST,
+            &format!("/api/servers/{server}/reload"),
+            Some(serde_json::json!({})),
+            HTTP_TIMEOUT,
+        )
+        .await?;
+    }
+    verify_change(hub, session, server, "reloaded").await
 }
 
 async fn refresh(
@@ -251,8 +277,7 @@ async fn refresh(
     }
     let catalog = match live(hub, session, server).await {
         Err(error) if error == FAILED && hub.reserve_auto_reload(server).await => {
-            reload(hub, server).await.map_err(|_| error)?;
-            live(hub, session, server).await?
+            return reload(hub, session, server).await;
         }
         result => result?,
     };
@@ -300,16 +325,22 @@ pub async fn get(
         .map(|tools| (tools, "live"))
 }
 
-pub fn store(hub: &Hub, server: &str, catalog: Catalog) -> Result<(), String> {
+pub async fn verify_change(
+    hub: &Hub,
+    session: Uuid,
+    server: &str,
+    status: &str,
+) -> Result<Vec<Tool>, String> {
     let key = hub.profile.catalog_key(server).map_err(|e| e.to_string())?;
+    let catalog = live(hub, session, server)
+        .await
+        .map_err(|error| format!("{server} was {status}, but live verification failed: {error}"))?;
     let dir = hub.profile.dir.join("catalog");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    write_json(
-        &dir.join(format!("{key}.json")),
-        &Entry {
-            updated: now(),
-            catalog,
-        },
-    )
-    .map_err(|e| e.to_string())
+    let entry = Entry {
+        updated: now(),
+        catalog,
+    };
+    write_json(&dir.join(format!("{key}.json")), &entry).map_err(|e| e.to_string())?;
+    Ok(entry.catalog.tools)
 }
