@@ -1,6 +1,6 @@
 # MCPHubSTDIO
 
-Connect a stdio MCP client to one shared, local [MCPHub](https://github.com/samanhappy/mcphub). The Rust starter handles MCP 2026-07-28 discovery, legacy initialization and ping, and `tools/list` locally. Discovery lists the available integration prefixes.
+Connect stdio and Streamable HTTP clients to one shared, local [MCPHub](https://github.com/samanhappy/mcphub). The Rust starter handles MCP 2026-07-28 discovery, legacy initialization and ping, and `tools/list` locally. Discovery lists the available integration prefixes.
 
 Each Windows user gets a local profile. The first starter launches MCPHub through `npx`, and later starters use the running instance. MCPHub talks to backend servers and can keep stdio backends idle between calls. It uses JSON settings and listens only on loopback.
 
@@ -26,6 +26,20 @@ command = 'C:\Users\you\AppData\Local\Programs\MCPHubSTDIO\mcphub-stdio.exe'
 tool_timeout_sec = 7500
 ```
 
+## Local HTTP
+
+The default launch serves stdio and HTTP together. For HTTP alone, run the following command and leave it running.
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\MCPHubSTDIO\mcphub-stdio.exe" --http-only
+```
+
+Use the launcher's printed URL (normally `http://127.0.0.1:31322/mcp`) and the JSON string from `%LOCALAPPDATA%\MCPHubSTDIO\http-token.json` as the bearer token. Keep it private. It grants the same tool and administration access as stdio. The endpoint rejects requests with an Origin header. Check that `tools/list` includes `get_tools`.
+
+One launcher per profile owns HTTP. Other launchers ask it to start MCPHub when needed and send tool requests directly to the shared hub. If the owner exits, another launcher tries to keep its port. Reconnect after takeover and reinitialize any legacy session. Check interrupted operations before retrying.
+
+Use `--http-port` to choose a preferred port. If busy, the launcher takes a free port and records its PID and port in `runtime.json`. The file can outlive the process. Verify the listener belongs to the launcher before sending credentials. A fresh launch after all launchers exit tries the preferred port again. Clients with a fixed URL need the new address if it changes.
+
 ## Tool timeouts
 
 The starter waits up to 7,400 seconds for a tool reply. When it starts MCPHub, it sets a default of 7,200 seconds per backend request. Set the client timeout higher than both to allow time for startup.
@@ -43,7 +57,7 @@ To override these defaults, set values from 1 to 2,147,483,647 in whole millisec
 
 Changing only `options.timeout` or `options.maxTotalTimeout` preserves the cached catalog. When a refresh takes more than 300 ms, it can return that snapshot as `catalogSource: last_known` and update it when MCPHub replies. Tool calls use the live hub. On first use, fetching an uncached catalog waits for the hub. Startup may also prompt MCPHub to populate its own missing backend catalogs.
 
-The default profile is `%LOCALAPPDATA%\MCPHubSTDIO`, using port `31321`. It contains `mcp_settings.json`, the catalog cache, and `hub.log`. For a separate instance, pass both `--profile-dir` and a free `--port`. The hub stays up when a client closes its stdio connection. Its logs can include backend diagnostics, and its profile holds the local hub credentials.
+The default profile is `%LOCALAPPDATA%\MCPHubSTDIO`, with preferred internal MCPHub port `31321`. When starting MCPHub, the launcher selects a free fallback if necessary and records the selected port in `hub-port.json`. A running hub keeps its port until it exits. The profile contains `mcp_settings.json`, the catalog cache, and `hub.log`. For a separate instance, pass both `--profile-dir` and a free `--port`. The hub stays up when a client closes its stdio connection. Its logs can include backend diagnostics, and its profile holds the local hub credentials.
 
 To register an MCP with custom process arguments or credentials, define an alias in `sources.json` in the profile directory. The descriptor uses [MCPHub server configuration](https://github.com/samanhappy/mcphub) fields. Give the agent the alias and a short description of the backend's purpose.
 

@@ -5,7 +5,6 @@ import { randomUUID, createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { createServer as createSocket } from 'node:net';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
@@ -44,8 +43,9 @@ async function eventually(check, limit = 5000) {
   assert.fail('Timed out waiting for fixture state');
 }
 
-function client(dir, port, overrides = {}, base = { ...env, MCPHUB_STDIO_LOG: 'summary' }) {
+function client(dir, port, overrides = {}, base = { ...env, MCPHUB_STDIO_LOG: 'summary' }, httpPort) {
   const args = ['--profile-dir', dir, '--port', String(port)];
+  if (httpPort) args.push('--http-port', String(httpPort));
   const child = spawn(binary, args, { env: { ...base, TEMP: dir, TMP: dir, TMPDIR: dir, ...overrides }, windowsHide: true });
   const pending = new Map();
   let sequence = 0;
@@ -85,7 +85,7 @@ function client(dir, port, overrides = {}, base = { ...env, MCPHUB_STDIO_LOG: 's
     });
   };
   return {
-    request,
+    request, child,
     cancelLast() { send("notifications/cancelled", {requestId:sequence}); },
     async open(protocol = modern) {
       version = protocol;
@@ -142,7 +142,7 @@ test('local discovery, background refresh and bounded catalog retries', async ()
   let releaseList;
   const server = createServer(async (req, res) => {
     const reply = (value, status = 200) => res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
-    if (req.url === '/readyz') return reply({ status: state === 'cold' ? 'not_ready' : 'ready' }, state === 'cold' ? 503 : 200);
+    if (req.url === '/readyz') return reply({ nodeId:'fixture', appliedVersion:0, status: state === 'cold' ? 'not_ready' : 'ready' }, state === 'cold' ? 503 : 200);
     if (req.url === '/api/servers' && req.method === 'POST') {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
@@ -401,6 +401,12 @@ test('local discovery, background refresh and bounded catalog retries', async ()
   }
 });
 
+async function rpc(response) {
+  const body = await response.text();
+  const raw = body.split('\n').find(line => line.startsWith('data: {'));
+  return JSON.parse(raw ? raw.slice(6) : body);
+}
+
 function hubPid(port) {
   if (process.platform !== 'win32') throw new Error('The live fixture uses Windows process inspection');
   const output = execFileSync('netstat.exe', ['-ano', '-p', 'tcp'], { encoding: 'utf8', windowsHide: true });
@@ -413,12 +419,17 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
   timeout: 240000,
 }, async () => {
   const dir = await profile();
-  const reserved = createSocket();
-  const port = await listen(reserved);
-  await new Promise(resolve => reserved.close(resolve));
+  let credentialLeak = false;
+  const reserved = createServer((req,res)=>{
+    credentialLeak ||= !!req.headers.authorization;
+    if (req.url === '/readyz') return res.end(JSON.stringify({status:'ready'}));
+    res.writeHead(404).end();
+  });
+  const preferred = await listen(reserved);
+  let port;
   const limits = { DEFAULT_REQUEST_TIMEOUT: '3000' };
-  const a = client(dir, port, limits);
-  const b = client(dir, port, limits);
+  const a = client(dir, preferred, limits);
+  const b = client(dir, preferred, limits);
   let pid;
   try {
     await Promise.all([a.open(), b.open(legacy)]);
@@ -434,6 +445,9 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
     assert.match(single.content[0].text, /^Tools \(1\): echo\.echo\./);
     assert.deepEqual(single.structuredContent.tools.map(t => t.name), ['echo.echo']);
     assert.deepEqual(single.structuredContent.tools[0].inputSchema.required, ['text']);
+    port = JSON.parse(await readFile(join(dir,'hub-port.json'),'utf8'));
+    assert.notEqual(port,preferred);
+    assert.equal(credentialLeak,false);
     pid = await eventually(() => hubPid(port));
     const settings = JSON.parse(await readFile(join(dir, 'mcp_settings.json'), 'utf8'));
     const creds = JSON.parse(await readFile(join(dir, 'credentials.json'), 'utf8'));
@@ -448,6 +462,27 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
     const result = await b.call('call', { tool: name, arguments: { text: 'alive' } });
     assert.equal(result.isError ?? false, false, JSON.stringify(result));
     assert.deepEqual(result.structuredContent, { echo: 'alive' });
+    const owner = await eventually(async () => {
+      const current = JSON.parse(await readFile(join(dir, 'runtime.json'), 'utf8'));
+      return current.pid === b.child.pid && current;
+    });
+    const bearer = JSON.parse(await readFile(join(dir, 'http-token.json'), 'utf8'));
+    const httpEcho = await fetch('http://127.0.0.1:' + owner.port + '/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer ' + bearer, 'content-type': 'application/json',
+        accept: 'application/json, text/event-stream', 'mcp-protocol-version': modern,
+        'mcp-method': 'tools/call', 'mcp-name': 'call',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+        name: 'call', arguments: { tool: name, arguments: { text: 'http' } },
+        _meta: { 'io.modelcontextprotocol/protocolVersion': modern,
+          'io.modelcontextprotocol/clientInfo': info, 'io.modelcontextprotocol/clientCapabilities': {} },
+      } }),
+      signal: AbortSignal.timeout(15000),
+    });
+    assert.equal(httpEcho.status, 200);
+    assert.deepEqual((await rpc(httpEcho)).result.structuredContent, { echo: 'http' });
     const expired = await b.call('call', { tool: name, arguments: { text: 'slow' } });
     assert.equal(expired.isError, true);
     assert.match(expired.content[0].text, /REQUEST_TIMEOUT|Request timed out/i);
@@ -471,7 +506,9 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
     await b.close();
     // Let MCPHub finish its asynchronous child cleanup before taskkill walks the tree.
     await delay(1000);
-    const currentPid = hubPid(port);
+    reserved.close();
+    port ??= await readFile(join(dir,'hub-port.json'),'utf8').then(JSON.parse).catch(()=>null);
+    const currentPid = port && port !== preferred && hubPid(port);
     if (currentPid && (!pid || currentPid === pid)) {
       const credentials = JSON.parse(await readFile(join(dir, 'credentials.json'), 'utf8'));
       const owned = await fetch(`http://127.0.0.1:${port}/api/servers`, {
@@ -485,7 +522,7 @@ test('CLI inventory, execution, cache, cancellation and scoped diagnostics', asy
   const dir = await profile();
   const server = createServer((req, res) => res.writeHead(200, {
     'Content-Type': 'application/json',
-  }).end(JSON.stringify({status:'ready'})));
+  }).end(JSON.stringify({nodeId:'fixture',appliedVersion:0,status:'ready'})));
   const port = await listen(server);
   const c = client(dir, port);
   const file = join(dir, 'cli_settings.json');
@@ -619,5 +656,68 @@ test('CLI inventory, execution, cache, cancellation and scoped diagnostics', asy
     await c.close(true);
     server.closeAllConnections();
     server.close();
+  }
+});
+test('hybrid election, bearer auth, takeover and HTTP-only preferred port', async () => {
+  const dir = await profile();
+  const backend = createServer((req, res) => res.end(JSON.stringify({nodeId:'fixture',appliedVersion:0,status:'ready',success:true})));
+  const port = await listen(backend);
+  const blocker = createServer((req,res)=>res.end('occupied'));
+  const preferred = await listen(blocker);
+  const read = async file => JSON.parse(await readFile(join(dir,file+'.json'),'utf8'));
+  const a = client(dir,port,{},undefined,preferred);
+  let b, standalone;
+  try {
+    await a.open();
+    const first = await eventually(()=>read('runtime').catch(()=>null));
+    assert.equal(first.pid,a.child.pid);
+    assert.notEqual(first.port,preferred);
+    const token = await read('http-token');
+    assert.notEqual(token,(await read('credentials')).token);
+    let url = 'http://127.0.0.1:'+first.port+'/mcp';
+    const headers = {authorization:'Bearer '+token,'content-type':'application/json',accept:'application/json, text/event-stream'};
+    const post = (method,params,extra={})=>fetch(url,{method:'POST',headers:{...headers,...extra},
+      body:JSON.stringify({jsonrpc:'2.0',id:1,method,params}),signal:AbortSignal.timeout(4000)});
+    assert.equal((await post('ping',{}, {authorization:'Bearer wrong'})).status,401);
+    assert.equal((await post('ping',{}, {origin:'https://example.com'})).status,403);
+    const init=await post('initialize',{protocolVersion:legacy,capabilities:{},clientInfo:info});
+    assert.equal(init.status,200);
+    const session=init.headers.get('mcp-session-id');
+    assert.ok(session);
+    assert.equal((await rpc(init)).result.protocolVersion,legacy);
+    const legacyHeaders={'mcp-session-id':session,'mcp-protocol-version':legacy};
+    const initialized=await fetch(url,{method:'POST',headers:{...headers,...legacyHeaders},
+      body:JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})});
+    assert.equal(initialized.status,202);
+    const list=await post('tools/list',{},legacyHeaders);
+    assert.deepEqual((await rpc(list)).result.tools.map(t=>t.name),starterTools);
+    b=client(dir,port,{},undefined,preferred);
+    await b.open();
+    await b.request("tools/list");
+    assert.equal((await read('runtime')).pid,first.pid);
+    await new Promise(resolve=>blocker.close(resolve));
+    const died=once(a.child,'exit');
+    a.child.kill();
+    await died;
+    await eventually(async()=> (await read('runtime')).pid===b.child.pid);
+    assert.equal((await read('runtime')).port,first.port);
+    const meta={_meta:{'io.modelcontextprotocol/protocolVersion':modern,'io.modelcontextprotocol/clientInfo':info,'io.modelcontextprotocol/clientCapabilities':{}}};
+    const modernHeaders={'mcp-protocol-version':modern};
+    const discovery=await post('server/discover',meta,{...modernHeaders,'mcp-method':'server/discover'});
+    assert.equal(discovery.status,200,await discovery.clone().text());
+    assert.ok((await rpc(discovery)).result.supportedVersions.includes(modern));
+    await b.close(true);
+    standalone=spawn(binary,['--http-only','--port',String(port),'--profile-dir',dir,'--http-port',String(preferred)],{env,stdio:'ignore',windowsHide:true});
+    await eventually(async()=> (await read('runtime')).pid===standalone.pid);
+    assert.equal((await read('runtime')).port,preferred);
+    url='http://127.0.0.1:'+preferred+'/mcp';
+    const inventory=await post('tools/call',{...meta,name:'get_tools',arguments:{}},{...modernHeaders,'mcp-method':'tools/call','mcp-name':'get_tools'});
+    assert.equal(inventory.status,200,await inventory.clone().text());
+    assert.ok((await rpc(inventory)).result.content.length);
+  } finally {
+    if (standalone) standalone.kill();
+    if (a.child.signalCode===null) await a.close();
+    await b?.close();
+    backend.close(); blocker.close();
   }
 });

@@ -1,6 +1,7 @@
 mod catalog;
 mod cli;
 mod diagnostics;
+mod http;
 mod hub;
 #[cfg(windows)]
 mod install_cleanup;
@@ -21,6 +22,8 @@ struct Options {
     profile_dir: Option<PathBuf>,
     port: Option<u16>,
     launch_hub: bool,
+    http_only: bool,
+    http_port: Option<u16>,
 }
 
 fn options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
@@ -29,7 +32,9 @@ fn options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => {
-                println!("Usage: mcphub-stdio [--profile-dir PATH] [--port PORT]");
+                println!(
+                    "Usage: mcphub-stdio [--profile-dir PATH] [--port PORT] [--http-port PORT] [--http-only]"
+                );
                 return Ok(None);
             }
             Some("--version" | "-V") => {
@@ -43,13 +48,18 @@ fn options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
                 options.profile_dir =
                     Some(args.next().ok_or("--profile-dir requires a path")?.into())
             }
-            Some("--port") => {
+            Some("--http-only") => options.http_only = true,
+            Some("--port" | "--http-port") => {
                 let port = args
                     .next()
                     .and_then(|value| value.to_str()?.parse::<u16>().ok())
                     .filter(|port| *port != 0)
-                    .ok_or("--port requires a number between 1 and 65535")?;
-                options.port = Some(port);
+                    .ok_or("Port must be a number between 1 and 65535")?;
+                if arg == "--port" {
+                    options.port = Some(port);
+                } else {
+                    options.http_port = Some(port);
+                }
             }
             Some("--launch-hub") => options.launch_hub = true,
             _ => return Err("Unknown argument. See --help.".into()),
@@ -75,10 +85,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     let _update = update::start();
     diagnostics::start(&hub.profile.dir);
+    let listener = http::start(hub.clone(), options.http_port.unwrap_or(31322))?;
     let background = hub.clone();
     tokio::spawn(async move {
         if let Err(error) = background.ready().await {
             eprintln!("MCPHub startup: {error}");
+        }
+    });
+    if options.http_only {
+        listener.await??;
+        return Ok(());
+    }
+    tokio::spawn(async move {
+        if let Err(error) = listener.await.unwrap_or_else(|e| Err(io::Error::other(e))) {
+            eprintln!("Launcher HTTP: {error}");
         }
     });
     let gateway = Gateway {

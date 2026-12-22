@@ -1,4 +1,4 @@
-use crate::profile::{Profile, lock_file};
+use crate::profile::{Profile, lock_file, read_json, write_json};
 use reqwest::{Client, Method, StatusCode};
 use serde_json::Value;
 use std::{
@@ -9,7 +9,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
     },
     time::Duration,
 };
@@ -37,10 +37,12 @@ pub struct Hub {
     startup: Arc<Mutex<()>>,
     auto_reloads: Arc<Mutex<HashMap<String, Instant>>>,
     verified: Arc<AtomicBool>,
+    port: Arc<AtomicU16>,
 }
 
 enum Probe {
     Offline,
+    Occupied,
     Starting,
     Ready,
 }
@@ -54,6 +56,7 @@ impl Hub {
             .build()?;
         Ok(Self {
             http,
+            port: Arc::new(AtomicU16::new(profile.port)),
             profile: Arc::new(profile),
             startup: Arc::new(Mutex::new(())),
             auto_reloads: Default::default(),
@@ -67,7 +70,10 @@ impl Hub {
     }
 
     pub fn url(&self, path: &str) -> String {
-        format!("http://127.0.0.1:{}{path}", self.profile.port)
+        format!(
+            "http://127.0.0.1:{}{path}",
+            self.port.load(Ordering::Relaxed)
+        )
     }
 
     pub fn verified(&self) -> bool {
@@ -75,6 +81,11 @@ impl Hub {
     }
 
     async fn probe(&self) -> Result<Probe, String> {
+        let port =
+            read_json::<u16>(&self.profile.dir.join("hub-port.json")).unwrap_or(self.profile.port);
+        if self.port.swap(port, Ordering::Relaxed) != port {
+            self.verified.store(false, Ordering::Relaxed);
+        }
         let response = match self
             .http
             .get(self.url("/readyz"))
@@ -84,16 +95,44 @@ impl Hub {
         {
             Ok(response) => response,
             Err(error) if error.is_connect() => return Ok(Probe::Offline),
-            Err(_) => return Err("The hub readiness endpoint did not respond".into()),
+            Err(e) if e.is_timeout() && self.verified() => {
+                return Err("The running hub did not respond to its readiness check".into());
+            }
+            Err(_) => return Ok(Probe::Occupied),
         };
         let status = response.status();
-        if status == StatusCode::SERVICE_UNAVAILABLE {
+        let body = response.json::<Value>().await.ok();
+        if status == StatusCode::SERVICE_UNAVAILABLE
+            && body.as_ref().is_some_and(|v| v["status"] == "not_ready")
+        {
             return Ok(Probe::Starting);
         }
-        let body = response.json::<Value>().await.ok();
         if !status.is_success() || body.as_ref().and_then(|v| v["status"].as_str()) != Some("ready")
         {
-            return Err("The configured port is occupied by a different service".into());
+            return Ok(Probe::Occupied);
+        }
+        // Many unrelated services also report {"status":"ready"}.
+        if !body
+            .as_ref()
+            .is_some_and(|v| v.get("nodeId").is_some() && v.get("appliedVersion").is_some())
+        {
+            let Ok(response) = self
+                .http
+                .get(self.url("/livez"))
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
+            else {
+                return Ok(Probe::Occupied);
+            };
+            if !response.status().is_success()
+                || !response
+                    .json::<Value>()
+                    .await
+                    .is_ok_and(|v| v["status"] == "alive")
+            {
+                return Ok(Probe::Occupied);
+            }
         }
         self.api(Method::GET, "/api/servers", None, Duration::from_secs(5))
             .await
@@ -103,17 +142,41 @@ impl Hub {
     }
 
     pub async fn ready(&self) -> Result<(), String> {
+        self.start_if_needed(true).await
+    }
+
+    pub async fn ensure_ready(&self) -> Result<(), String> {
+        self.start_if_needed(false).await
+    }
+
+    async fn start_if_needed(&self, delegate: bool) -> Result<(), String> {
         let _startup = self.startup.lock().await;
+        let mut delegated = false;
         let mut launcher = match self.probe().await? {
             Probe::Ready => return Ok(()),
             Probe::Starting => None,
-            Probe::Offline => Some(self.spawn_launcher().map_err(|e| e.to_string())?),
+            Probe::Offline | Probe::Occupied if delegate && crate::http::wake_owner(self).await => {
+                delegated = true;
+                None
+            }
+            Probe::Offline | Probe::Occupied => {
+                Some(self.spawn_launcher().map_err(|e| e.to_string())?)
+            }
         };
-        let deadline = Instant::now() + STARTUP;
+        let started = Instant::now();
+        let deadline = started + STARTUP;
         while Instant::now() < deadline {
             sleep(POLL).await;
             if matches!(self.probe().await?, Probe::Ready) {
                 return Ok(());
+            }
+            if delegated && started.elapsed() >= Duration::from_secs(4) {
+                delegated = false;
+                let lock = lock_file(&self.profile.dir, "hub.lock").map_err(|e| e.to_string())?;
+                if lock.try_lock().is_ok() {
+                    drop(lock);
+                    launcher = Some(self.spawn_launcher().map_err(|e| e.to_string())?);
+                }
             }
             if let Some(child) = &mut launcher
                 && let Some(status) = child.try_wait().map_err(|e| e.to_string())?
@@ -167,14 +230,20 @@ impl Hub {
             Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
             Err(error) => return Err(error.to_string()),
         }
-        if !matches!(self.probe().await?, Probe::Offline) {
+        if matches!(self.probe().await?, Probe::Ready | Probe::Starting) {
             return Ok(());
         }
+        // Node binds its own socket. Keep selection and startup under the same profile lock.
+        let socket = std::net::TcpListener::bind(("127.0.0.1", self.profile.port))
+            .or_else(|_| std::net::TcpListener::bind(("127.0.0.1", 0)))
+            .map_err(|e| e.to_string())?;
+        let port = socket.local_addr().map_err(|e| e.to_string())?.port();
+        write_json(&self.profile.dir.join("hub-port.json"), &port).map_err(|e| e.to_string())?;
         let mut command = Command::new(if cfg!(windows) { "npx.cmd" } else { "npx" });
         command
             .args(["-y", "--prefer-online", "@samanhappy/mcphub@latest"])
             .current_dir(&self.profile.dir)
-            .env("PORT", self.profile.port.to_string())
+            .env("PORT", port.to_string())
             .env("MCPHUB_HOST", "127.0.0.1")
             .env("MCPHUB_SETTING_PATH", self.profile.settings_path())
             .env("JWT_SECRET", self.profile.jwt_secret())
@@ -189,6 +258,7 @@ impl Hub {
             .env_remove("BASE_PATH");
         self.log_process(&mut command).map_err(|e| e.to_string())?;
         detached(&mut command);
+        drop(socket);
         let mut child = command
             .spawn()
             .map_err(|e| format!("Could not launch npx: {e}"))?;
