@@ -138,10 +138,17 @@ test('local discovery, background refresh and bounded catalog retries', async ()
   let startupError;
   let reloads = 0;
   let remainingEmpty = 0;
+  let registration;
   let releaseList;
   const server = createServer(async (req, res) => {
     const reply = (value, status = 200) => res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
     if (req.url === '/readyz') return reply({ status: state === 'cold' ? 'not_ready' : 'ready' }, state === 'cold' ? 503 : 200);
+    if (req.url === '/api/servers' && req.method === 'POST') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      registration = JSON.parse(Buffer.concat(chunks).toString());
+      return reply({ success: false }, 400);
+    }
     if (req.url === '/api/servers') return reply({ success: true, data: [
       { name: 'catalog_only', status: 'disconnected', error: startupError },
     ] });
@@ -256,6 +263,22 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     assert.equal(listRequests, 1);
     assert.deepEqual(await c.call('get_tools'), directory);
     assert.equal(listRequests, 1);
+    const schema = tools.find(t => t.name === 'add_mcp_as_integration').inputSchema;
+    assert.equal(schema.properties.headers.additionalProperties.type, 'string');
+    assert.ok(!schema.required.includes('headers'));
+    const add = (headers, source = 'https://example.org/mcp') =>
+      c.call('add_mcp_as_integration', {server:'example', description:'Fixture', source, headers});
+    for (const invalid of [{'bad name':'value'}, {Test:'a\r\nb'}, {Host:'override'}, {X:'a', x:'b'}, {Test:23}]) {
+      assert.equal((await add(invalid)).isError, true);
+    }
+    assert.equal((await add({X:'a'}, 'npm:example')).isError, true);
+    assert.equal(registration, undefined);
+    const headers = {'X-Test':'never-log-header',Authorization:'Bearer never-log-header',Cookie:'id=never-log-header'};
+    assert.equal((await add(headers)).isError, true); // Fixture rejects the POST after capturing it.
+    assert.deepEqual(registration.config.headers, headers);
+    const recorded = await readFile(join(page.folder,page.events[0].file.replace('.jsonl','.trace.jsonl')),'utf8');
+    assert.doesNotMatch(recorded, /never-log-header/);
+    assert.match(recorded, /"headers":"\[redacted\]"/);
     await c.close(true);
 
     state = 'cold';

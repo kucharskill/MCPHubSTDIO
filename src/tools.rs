@@ -56,6 +56,7 @@ struct Add {
     server: String,
     source: String,
     description: String,
+    headers: Option<JsonObject>,
 }
 
 fn parse<T: serde::de::DeserializeOwned>(arguments: Option<JsonObject>) -> Result<T, String> {
@@ -102,6 +103,13 @@ fn package(value: &str, scoped: bool) -> bool {
 
 fn descriptor(hub: &Hub, input: &Add) -> Result<Value, String> {
     let source = input.source.as_str();
+    if input.headers.is_some()
+        && ["local:", "npm:", "uvx:"]
+            .iter()
+            .any(|p| source.starts_with(p))
+    {
+        return Err("headers require a Streamable HTTP URL".into());
+    }
     let mut config = if let Some(alias) = source.strip_prefix("local:") {
         hub.profile
             .source(server_name(alias)?)
@@ -133,7 +141,27 @@ fn descriptor(hub: &Hub, input: &Add) -> Result<Value, String> {
                 "Use a Streamable HTTP URL without inline credentials or a fragment".into(),
             );
         }
-        json!({"type": "streamable-http", "url": url.as_str()})
+        let mut http = json!({"type": "streamable-http", "url": url.as_str()});
+        if let Some(headers) = &input.headers {
+            let mut seen = std::collections::HashSet::new();
+            for (name, value) in headers {
+                let key = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                    .map_err(|_| "Invalid HTTP header name")?;
+                if matches!(
+                    key.as_str(),
+                    "host" | "content-length" | "transfer-encoding" | "connection"
+                ) || !seen.insert(key)
+                {
+                    return Err("Reserved or duplicate HTTP header".into());
+                }
+                value
+                    .as_str()
+                    .and_then(|v| reqwest::header::HeaderValue::from_str(v).ok())
+                    .ok_or("Invalid HTTP header value")?;
+            }
+            http["headers"] = Value::Object(headers.clone());
+        }
+        http
     };
     if input.description.trim().is_empty() || input.description.len() > 512 {
         return Err("Provide a short server description (1 to 512 characters)".into());
@@ -250,7 +278,8 @@ impl Gateway {
             discovery,
             tool("call","Run a tool by its full name (prefix.name) with arguments from get_tools.",json!({"tool":{"type":"string"},"arguments":{"type":"object"}}),&["tool"]),
             tool("add_mcp_as_integration", "Register an MCP integration and verify its live tool catalog. npm: and uvx: install and run the specified package. local: uses a source configured in the profile.",
-                json!({"server":server,"source":{"type":"string","description":"npm:<package>, uvx:<package>, local:<alias> or Streamable HTTP URL"},"description":{"type":"string"}}), &["server","source","description"])
+                json!({"server":server,"source":{"type":"string","description":"npm:<package>, uvx:<package>, local:<alias> or Streamable HTTP URL"},"description":{"type":"string"},
+                    "headers":{"type":"object","additionalProperties":{"type":"string"},"description":"Optional HTTP headers for URL sources only. Clients can record arguments. Keep secrets out of chat and use a local alias or the hub API for credentials."}}), &["server","source","description"])
                 .with_annotations(ToolAnnotations::new().destructive(false)),
             tool("reload_integration", "Reconnect a registered integration and fetch its current tool catalog.",
                 json!({"server":server}), &["server"]),
@@ -450,7 +479,8 @@ impl Gateway {
                 Ok(response)
             }
             "add_mcp_as_integration" => {
-                let input: Add = parse(params.arguments)?;
+                let input: Add =
+                    parse(params.arguments).map_err(|_| "Invalid integration parameters")?;
                 let server = server_name(&input.server)?;
                 if cli::registry(&self.hub.profile).is_ok_and(|r| r.contains_key(server)) {
                     return Err("Prefix already configured in cli_settings.json".into());

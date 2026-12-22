@@ -81,6 +81,7 @@ fn redact(value: &mut Value) {
                     "key",
                     "cookie",
                     "authorization",
+                    "headers",
                     "credential",
                     "passwd",
                     "connectionstring",
