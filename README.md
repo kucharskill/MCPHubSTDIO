@@ -34,9 +34,9 @@ The launcher uses stdio by default. To serve Streamable HTTP, start a separate i
 & "$env:LOCALAPPDATA\Programs\MCPHubSTDIO\mcphub-stdio.exe" --http-only
 ```
 
-Use the launcher's printed URL (normally `http://127.0.0.1:31322/mcp`) and the JSON string from `%LOCALAPPDATA%\MCPHubSTDIO\http-token.json` as the bearer token. Keep it private. It grants the same tool and administration access as stdio. The endpoint rejects requests with an Origin header. Check that `tools/list` includes `get_tools`.
+Use the printed URL (normally `http://127.0.0.1:31322/mcp`) and the single line on stdout as your bearer token. The URL and logs go to stderr. Keep stdout and terminal history private. The token grants the same tool and administration access as stdio. The endpoint rejects requests with an Origin header. Check that `tools/list` includes `get_tools`.
 
-Only one HTTP server runs per profile. A second `--http-only` invocation prints the running server's PID and URL and exits with code 0. Closing the server leaves stdio clients running. To restart HTTP, run the command again.
+Only one HTTP server runs per profile. A second `--http-only` invocation reads the same token from `%LOCALAPPDATA%\MCPHubSTDIO\http-token.json`, prints it to stdout, reports the PID and URL on stderr, and exits with code 0. Closing the server leaves stdio clients running. To restart HTTP, run the command again.
 
 Use `--http-port` to choose a preferred port. Each start tries that port first, then a free port if necessary. The launcher writes its PID and port to `runtime.json`. The file can outlive the process. Verify the listener before sending credentials and update clients with a fixed URL if the port changes.
 

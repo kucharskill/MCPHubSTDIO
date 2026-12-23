@@ -135,11 +135,11 @@ impl Profile {
         Ok(profile)
     }
 
-    pub fn http_token(&self) -> io::Result<String> {
+    pub fn http_token(&self, create: bool) -> io::Result<String> {
         let path = self.dir.join("http-token.json");
         let http_token: String = match read_json(&path) {
             Ok(value) => value,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
                 let value = secret();
                 write_json(&path, &value)?;
                 value

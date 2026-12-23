@@ -24,7 +24,7 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, TryLockError},
-    io,
+    io::{self, Write},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -46,6 +46,11 @@ pub struct Listener {
     auth: String,
 }
 
+// Keep credentials separate from stderr diagnostics. A detached server may have no stdout.
+fn print_token(token: &str) {
+    let _ = writeln!(io::stdout().lock(), "{token}");
+}
+
 pub fn bind(hub: &Hub, preferred: u16) -> io::Result<Option<Listener>> {
     let dir = &hub.profile.dir;
     // Serialize the short bind/publish step so a concurrent start sees the new address.
@@ -61,11 +66,12 @@ pub fn bind(hub: &Hub, preferred: u16) -> io::Result<Option<Listener>> {
                 "Already running (PID {}) http://127.0.0.1:{}/mcp",
                 owner.pid, owner.port
             );
+            print_token(&hub.profile.http_token(false)?);
             return Ok(None);
         }
         Err(e) => return Err(e.into()),
     }
-    let auth = format!("Bearer {}", hub.profile.http_token()?);
+    let token = hub.profile.http_token(true)?;
     let preferred = if preferred == hub.profile.port {
         0
     } else {
@@ -93,10 +99,11 @@ pub fn bind(hub: &Hub, preferred: u16) -> io::Result<Option<Listener>> {
             port,
         },
     )?;
+    print_token(&token);
     Ok(Some(Listener {
         _lock: lock,
         socket,
-        auth,
+        auth: format!("Bearer {token}"),
     }))
 }
 

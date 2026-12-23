@@ -662,14 +662,16 @@ test('CLI inventory, execution, cache, cancellation and scoped diagnostics', asy
 function httpClient(dir, port, preferred = 31322) {
   const child = spawn(binary, ['--http-only', '--port', String(port), '--profile-dir', dir, '--http-port', String(preferred)], {
     env: { ...env, TEMP: dir, TMP: dir, TMPDIR: dir, MCPHUB_STDIO_LOG: 'off' },
-    stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
   });
-  let log = '';
+  let log = '', output = '';
+  child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
   child.stderr.setEncoding('utf8').on('data', chunk => { log += chunk; });
   const done = once(child, 'close');
   return {
     done,
     log: () => log,
+    hasToken: token => output === token + "\n",
     ready: () => eventually(async () => {
       if (!log.includes('START http://')) return false;
       const owner = JSON.parse(await readFile(join(dir, 'runtime.json'), 'utf8'));
@@ -700,6 +702,7 @@ test('independent stdio and singleton HTTP, live logs and preferred port', async
     const first=await http.ready();
     assert.notEqual(first.port,preferred);
     const token = await read('http-token');
+    await eventually(() => http.hasToken(token));
     assert.notEqual(token,(await read('credentials')).token);
     let url = 'http://127.0.0.1:'+first.port+'/mcp';
     const headers = {authorization:'Bearer '+token,'content-type':'application/json',accept:'application/json, text/event-stream'};
@@ -721,6 +724,8 @@ test('independent stdio and singleton HTTP, live logs and preferred port', async
     duplicate=httpClient(dir,port,preferred);
     const [exit]=await Promise.race([duplicate.done,delay(4000,-1,{ref:false}).then(()=>[-1])]);
     assert.equal(exit,0);
+    assert.ok(duplicate.hasToken(token));
+    assert.ok(!duplicate.log().includes(token));
     assert.ok(duplicate.log().includes('Already running (PID '+first.pid+') '+url));
     assert.deepEqual(await read('runtime'),first);
     assert.equal((await fetch(url.replace('/mcp','/wake'),{method:'POST',headers})).status,404);
@@ -751,6 +756,7 @@ test('independent stdio and singleton HTTP, live logs and preferred port', async
     if (process.env.HUB_TEST_LIVE === '1') {
       await eventually(() => http.log().split(' STATS ').length >= 3, 40000);
     }
+    assert.ok(http.hasToken(token));
     assert.ok(!http.log().includes(token));
     assert.doesNotMatch(http.log(),/DO_NOT_LOG/);
   } finally {
