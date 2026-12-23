@@ -82,25 +82,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         hub.launch().await.map_err(io::Error::other)?;
         return Ok(());
     }
+    let listener = if options.http_only {
+        let Some(listener) = http::bind(&hub, options.http_port.unwrap_or(31322))? else {
+            return Ok(());
+        };
+        Some(listener)
+    } else {
+        None
+    };
     #[cfg(windows)]
     let _update = update::start();
     diagnostics::start(&hub.profile.dir);
-    let listener = http::start(hub.clone(), options.http_port.unwrap_or(31322))?;
     let background = hub.clone();
     tokio::spawn(async move {
         if let Err(error) = background.ready().await {
             eprintln!("MCPHub startup: {error}");
         }
     });
-    if options.http_only {
-        listener.await??;
-        return Ok(());
+    if let Some(listener) = listener {
+        return Ok(listener.serve(hub).await?);
     }
-    tokio::spawn(async move {
-        if let Err(error) = listener.await.unwrap_or_else(|e| Err(io::Error::other(e))) {
-            eprintln!("Launcher HTTP: {error}");
-        }
-    });
     let gateway = Gateway {
         hub,
         session: Uuid::new_v4(),

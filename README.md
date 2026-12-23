@@ -28,7 +28,7 @@ tool_timeout_sec = 7500
 
 ## Local HTTP
 
-The default launch serves stdio and HTTP together. For HTTP alone, run the following command and leave it running.
+The launcher uses stdio by default. To serve Streamable HTTP, start a separate instance and leave it running. Both modes share the same local MCPHub.
 
 ```powershell
 & "$env:LOCALAPPDATA\Programs\MCPHubSTDIO\mcphub-stdio.exe" --http-only
@@ -36,9 +36,11 @@ The default launch serves stdio and HTTP together. For HTTP alone, run the follo
 
 Use the launcher's printed URL (normally `http://127.0.0.1:31322/mcp`) and the JSON string from `%LOCALAPPDATA%\MCPHubSTDIO\http-token.json` as the bearer token. Keep it private. It grants the same tool and administration access as stdio. The endpoint rejects requests with an Origin header. Check that `tools/list` includes `get_tools`.
 
-One launcher per profile owns HTTP. Other launchers ask it to start MCPHub when needed and send tool requests directly to the shared hub. If the owner exits, another launcher tries to keep its port. Reconnect after takeover and reinitialize any legacy session. Check interrupted operations before retrying.
+Only one HTTP server runs per profile. A second `--http-only` invocation prints the running server's PID and URL and exits with code 0. Closing the server leaves stdio clients running. To restart HTTP, run the command again.
 
-Use `--http-port` to choose a preferred port. If busy, the launcher takes a free port and records its PID and port in `runtime.json`. The file can outlive the process. Verify the listener belongs to the launcher before sending credentials. A fresh launch after all launchers exit tries the preferred port again. Clients with a fixed URL need the new address if it changes.
+Use `--http-port` to choose a preferred port. Each start tries that port first, then a free port if necessary. The launcher writes its PID and port to `runtime.json`. The file can outlive the process. Verify the listener before sending credentials and update clients with a fixed URL if the port changes.
+
+The HTTP console shows requests as they arrive, with UTC timestamps. Match each tool's `BEGIN` line to its `OK` or `ERROR` line by number. The log omits payloads and traffic from other launchers. On Windows, `STATS` reports the HTTP process's working set and the system-wide count of processes with the same executable name at startup and every 30 seconds.
 
 ## Tool timeouts
 

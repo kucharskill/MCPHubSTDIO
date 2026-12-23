@@ -24,7 +24,6 @@ pub struct Profile {
     pub dir: PathBuf,
     pub port: u16,
     credentials: Credentials,
-    pub http_token: String,
 }
 
 pub fn default_dir() -> io::Result<PathBuf> {
@@ -109,21 +108,7 @@ impl Profile {
                 credentials.port
             )));
         }
-        let path = dir.join("http-token.json");
-        let http_token: String = match read_json(&path) {
-            Ok(value) => value,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let value = secret();
-                write_json(&path, &value)?;
-                value
-            }
-            Err(e) => return Err(e),
-        };
-        if http_token.len() != 64 || !http_token.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(io::Error::other("Invalid launcher HTTP token"));
-        }
         let profile = Self {
-            http_token,
             dir,
             port,
             credentials,
@@ -148,6 +133,23 @@ impl Profile {
             )?;
         }
         Ok(profile)
+    }
+
+    pub fn http_token(&self) -> io::Result<String> {
+        let path = self.dir.join("http-token.json");
+        let http_token: String = match read_json(&path) {
+            Ok(value) => value,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let value = secret();
+                write_json(&path, &value)?;
+                value
+            }
+            Err(e) => return Err(e),
+        };
+        if http_token.len() != 64 || !http_token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::Error::other("Invalid launcher HTTP token"));
+        }
+        Ok(http_token)
     }
 
     pub fn settings_path(&self) -> PathBuf {

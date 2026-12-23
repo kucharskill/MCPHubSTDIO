@@ -19,7 +19,7 @@ tokio = { version = "1", features = ["rt", "macros", "process", "io-std", "io-ut
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinHttp"] }
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinHttp", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 [profile.release]
 opt-level = "s"

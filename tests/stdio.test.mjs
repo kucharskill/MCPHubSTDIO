@@ -85,7 +85,7 @@ function client(dir, port, overrides = {}, base = { ...env, MCPHUB_STDIO_LOG: 's
     });
   };
   return {
-    request, child,
+    request,
     cancelLast() { send("notifications/cancelled", {requestId:sequence}); },
     async open(protocol = modern) {
       version = protocol;
@@ -430,7 +430,7 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
   const limits = { DEFAULT_REQUEST_TIMEOUT: '3000' };
   const a = client(dir, preferred, limits);
   const b = client(dir, preferred, limits);
-  let pid;
+  let pid, http;
   try {
     await Promise.all([a.open(), b.open(legacy)]);
     assert.deepEqual((await a.request('tools/list')).tools.map(tool => tool.name), starterTools);
@@ -462,10 +462,9 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
     const result = await b.call('call', { tool: name, arguments: { text: 'alive' } });
     assert.equal(result.isError ?? false, false, JSON.stringify(result));
     assert.deepEqual(result.structuredContent, { echo: 'alive' });
-    const owner = await eventually(async () => {
-      const current = JSON.parse(await readFile(join(dir, 'runtime.json'), 'utf8'));
-      return current.pid === b.child.pid && current;
-    });
+    assert.equal(existsSync(join(dir,'runtime.json')),false);
+    http = httpClient(dir,preferred);
+    const owner = await http.ready();
     const bearer = JSON.parse(await readFile(join(dir, 'http-token.json'), 'utf8'));
     const httpEcho = await fetch('http://127.0.0.1:' + owner.port + '/mcp', {
       method: 'POST',
@@ -502,6 +501,7 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
     const removed = await b.call('remove_integration', { server: 'echo' });
     assert.equal(removed.structuredContent.status, 'removed', JSON.stringify(removed));
   } finally {
+    await http?.close();
     await a.close();
     await b.close();
     // Let MCPHub finish its asynchronous child cleanup before taskkill walks the tree.
@@ -530,7 +530,7 @@ test('CLI inventory, execution, cache, cancellation and scoped diagnostics', asy
   await writeFile(js, `
     const fs = require('node:fs');
     if(process.argv[2]==='slow'){
-      const child=require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],{stdio:'ignore'});
+      const child=require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],{stdio:'ignore',windowsHide:true});
       if(process.env.MARKER)fs.writeFileSync(process.env.MARKER,JSON.stringify([process.pid,child.pid]));
       setTimeout(()=>{},30000);
     }
@@ -658,7 +658,31 @@ test('CLI inventory, execution, cache, cancellation and scoped diagnostics', asy
     server.close();
   }
 });
-test('hybrid election, bearer auth, takeover and HTTP-only preferred port', async () => {
+
+function httpClient(dir, port, preferred = 31322) {
+  const child = spawn(binary, ['--http-only', '--port', String(port), '--profile-dir', dir, '--http-port', String(preferred)], {
+    env: { ...env, TEMP: dir, TMP: dir, TMPDIR: dir, MCPHUB_STDIO_LOG: 'off' },
+    stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true,
+  });
+  let log = '';
+  child.stderr.setEncoding('utf8').on('data', chunk => { log += chunk; });
+  const done = once(child, 'close');
+  return {
+    done,
+    log: () => log,
+    ready: () => eventually(async () => {
+      if (!log.includes('START http://')) return false;
+      const owner = JSON.parse(await readFile(join(dir, 'runtime.json'), 'utf8'));
+      return owner.pid === child.pid && owner;
+    }),
+    async close() {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      await done;
+    },
+  };
+}
+
+test('independent stdio and singleton HTTP, live logs and preferred port', async () => {
   const dir = await profile();
   const backend = createServer((req, res) => res.end(JSON.stringify({nodeId:'fixture',appliedVersion:0,status:'ready',success:true})));
   const port = await listen(backend);
@@ -666,11 +690,14 @@ test('hybrid election, bearer auth, takeover and HTTP-only preferred port', asyn
   const preferred = await listen(blocker);
   const read = async file => JSON.parse(await readFile(join(dir,file+'.json'),'utf8'));
   const a = client(dir,port,{},undefined,preferred);
-  let b, standalone;
+  let http, duplicate;
   try {
     await a.open();
-    const first = await eventually(()=>read('runtime').catch(()=>null));
-    assert.equal(first.pid,a.child.pid);
+    await a.request('tools/list');
+    assert.equal(existsSync(join(dir,'runtime.json')),false);
+    assert.equal(existsSync(join(dir,'http-token.json')),false);
+    http=httpClient(dir,port,preferred);
+    const first=await http.ready();
     assert.notEqual(first.port,preferred);
     const token = await read('http-token');
     assert.notEqual(token,(await read('credentials')).token);
@@ -691,33 +718,45 @@ test('hybrid election, bearer auth, takeover and HTTP-only preferred port', asyn
     assert.equal(initialized.status,202);
     const list=await post('tools/list',{},legacyHeaders);
     assert.deepEqual((await rpc(list)).result.tools.map(t=>t.name),starterTools);
-    b=client(dir,port,{},undefined,preferred);
-    await b.open();
-    await b.request("tools/list");
-    assert.equal((await read('runtime')).pid,first.pid);
+    duplicate=httpClient(dir,port,preferred);
+    const [exit]=await Promise.race([duplicate.done,delay(4000,-1,{ref:false}).then(()=>[-1])]);
+    assert.equal(exit,0);
+    assert.ok(duplicate.log().includes('Already running (PID '+first.pid+') '+url));
+    assert.deepEqual(await read('runtime'),first);
+    assert.equal((await fetch(url.replace('/mcp','/wake'),{method:'POST',headers})).status,404);
     await new Promise(resolve=>blocker.close(resolve));
-    const died=once(a.child,'exit');
-    a.child.kill();
-    await died;
-    await eventually(async()=> (await read('runtime')).pid===b.child.pid);
-    assert.equal((await read('runtime')).port,first.port);
+    await a.close(true);
     const meta={_meta:{'io.modelcontextprotocol/protocolVersion':modern,'io.modelcontextprotocol/clientInfo':info,'io.modelcontextprotocol/clientCapabilities':{}}};
     const modernHeaders={'mcp-protocol-version':modern};
     const discovery=await post('server/discover',meta,{...modernHeaders,'mcp-method':'server/discover'});
     assert.equal(discovery.status,200,await discovery.clone().text());
     assert.ok((await rpc(discovery)).result.supportedVersions.includes(modern));
-    await b.close(true);
-    standalone=spawn(binary,['--http-only','--port',String(port),'--profile-dir',dir,'--http-port',String(preferred)],{env,stdio:'ignore',windowsHide:true});
-    await eventually(async()=> (await read('runtime')).pid===standalone.pid);
-    assert.equal((await read('runtime')).port,preferred);
+    await eventually(()=>http.log().includes('STATS http_ram='));
+    assert.match(http.log(),/launcher_processes=\d+/);
+    assert.match(http.log(),/initialize/);
+    assert.match(http.log(),/tools\/list/);
+    assert.match(http.log(),/server\/discover/);
+    await http.close();
+    http=httpClient(dir,port,preferred);
+    assert.equal((await http.ready()).port,preferred);
     url='http://127.0.0.1:'+preferred+'/mcp';
     const inventory=await post('tools/call',{...meta,name:'get_tools',arguments:{}},{...modernHeaders,'mcp-method':'tools/call','mcp-name':'get_tools'});
     assert.equal(inventory.status,200,await inventory.clone().text());
     assert.ok((await rpc(inventory)).result.content.length);
+    const bad=await post('tools/call',{...meta,name:'call',arguments:{tool:'missing.tool',arguments:{secret:'DO_NOT_LOG'}}},{...modernHeaders,'mcp-method':'tools/call','mcp-name':'call'});
+    assert.equal((await rpc(bad)).result.isError,true);
+    await eventually(()=>http.log().includes('ERROR call missing.tool'));
+    assert.match(http.log(),/#1 BEGIN get_tools/);
+    assert.match(http.log(),/#1 OK get_tools \d+ms/);
+    if (process.env.HUB_TEST_LIVE === '1') {
+      await eventually(() => http.log().split(' STATS ').length >= 3, 40000);
+    }
+    assert.ok(!http.log().includes(token));
+    assert.doesNotMatch(http.log(),/DO_NOT_LOG/);
   } finally {
-    if (standalone) standalone.kill();
-    if (a.child.signalCode===null) await a.close();
-    await b?.close();
+    await duplicate?.close();
+    await http?.close();
+    await a.close();
     backend.close(); blocker.close();
   }
 });

@@ -9,41 +9,30 @@ use axum::{
     http::{StatusCode, header},
     middleware::{self, Next},
 };
-use rmcp::transport::streamable_http_server::{
-    StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+use rmcp::{
+    ErrorData, RoleServer, ServerHandler,
+    model::{
+        CallToolRequestParams, CallToolResponse, CancelledNotificationParam, DiscoverResult,
+        InitializeRequestParams, InitializeResult, ListToolsResult, PaginatedRequestParams,
+        ServerConfig,
+    },
+    service::{NotificationContext, RequestContext},
+    transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    },
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     fs::{File, TryLockError},
     io,
-    sync::Arc,
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::net::TcpListener;
 use uuid::Uuid;
-
-// A stale listener address must never receive the MCP bearer token.
-fn wake_key(hub: &Hub, pid: u32) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(format!("wake/{pid}/{}", hub.profile.http_token))
-    )
-}
-
-pub async fn wake_owner(hub: &Hub) -> bool {
-    let Some(o) = owner(hub) else { return false };
-    if o.pid == std::process::id() {
-        return false;
-    }
-    hub.http
-        .post(format!("http://127.0.0.1:{}/wake", o.port))
-        .header("x-launcher-wake", wake_key(hub, o.pid))
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await
-        .is_ok_and(|r| r.status() == StatusCode::ACCEPTED)
-}
 
 #[derive(Serialize, Deserialize)]
 struct Owner {
@@ -51,61 +40,76 @@ struct Owner {
     port: u16,
 }
 
-fn owner(hub: &Hub) -> Option<Owner> {
-    read_json(&hub.profile.dir.join("runtime.json")).ok()
+pub struct Listener {
+    _lock: File,
+    socket: TcpListener,
+    auth: String,
 }
 
-fn acquire(lock: &File) -> io::Result<bool> {
+pub fn bind(hub: &Hub, preferred: u16) -> io::Result<Option<Listener>> {
+    let dir = &hub.profile.dir;
+    // Serialize the short bind/publish step so a concurrent start sees the new address.
+    let startup = lock_file(dir, "profile.lock")?;
+    startup.lock()?;
+    let lock = lock_file(dir, "gateway.lock")?;
+    let path = dir.join("runtime.json");
     match lock.try_lock() {
-        Ok(()) => Ok(true),
-        Err(TryLockError::WouldBlock) => Ok(false),
-        Err(e) => Err(e.into()),
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            let owner: Owner = read_json(&path)?;
+            eprintln!(
+                "Already running (PID {}) http://127.0.0.1:{}/mcp",
+                owner.pid, owner.port
+            );
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
     }
+    let auth = format!("Bearer {}", hub.profile.http_token()?);
+    let preferred = if preferred == hub.profile.port {
+        0
+    } else {
+        preferred
+    };
+    let socket = match std::net::TcpListener::bind(("127.0.0.1", preferred)) {
+        Ok(l) => l,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            std::net::TcpListener::bind(("127.0.0.1", 0))?
+        }
+        Err(e) => return Err(e),
+    };
+    socket.set_nonblocking(true)?;
+    let socket = TcpListener::from_std(socket)?;
+    let port = socket.local_addr()?.port();
+    write_json(
+        &path,
+        &Owner {
+            pid: std::process::id(),
+            port,
+        },
+    )?;
+    Ok(Some(Listener {
+        _lock: lock,
+        socket,
+        auth,
+    }))
 }
 
-pub fn start(hub: Hub, preferred: u16) -> io::Result<JoinHandle<io::Result<()>>> {
-    let lock = lock_file(&hub.profile.dir, "gateway.lock")?;
-    let first = acquire(&lock)?;
-    Ok(tokio::spawn(async move {
-        if !first {
-            loop {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                if acquire(&lock)? {
-                    break;
-                }
-            }
-        }
-        let port = if first {
-            preferred
-        } else {
-            owner(&hub).map_or(preferred, |o| o.port)
-        };
-        let listener =
-            match TcpListener::bind(("127.0.0.1", if port == hub.profile.port { 0 } else { port }))
-                .await
-            {
-                Ok(l) => l,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
-                    ) =>
-                {
-                    TcpListener::bind(("127.0.0.1", 0)).await?
-                }
-                Err(e) => return Err(e),
-            };
-        let port = listener.local_addr()?.port();
-        let path = hub.profile.dir.join("runtime.json");
-        let auth = format!("Bearer {}", hub.profile.http_token);
-        let wake = hub.clone();
-        let wake_token = wake_key(&hub, std::process::id());
+impl Listener {
+    pub async fn serve(self, hub: Hub) -> io::Result<()> {
+        let port = self.socket.local_addr()?.port();
+        let auth = self.auth;
         let service = StreamableHttpService::new(
             move || {
-                Ok(Gateway {
+                Ok(Logged(Gateway {
                     hub: hub.clone(),
                     session: Uuid::new_v4(),
-                })
+                }))
             },
             Arc::new(LocalSessionManager::default()),
             StreamableHttpServerConfig::default().with_json_response(true),
@@ -118,41 +122,176 @@ pub fn start(hub: Hub, preferred: u16) -> io::Result<JoinHandle<io::Result<()>>>
                     .get(header::AUTHORIZATION)
                     .is_some_and(|h| h.as_bytes() == auth.as_bytes());
                 async move {
-                    if req.headers().contains_key(header::ORIGIN) {
-                        return Err(StatusCode::FORBIDDEN);
+                    let response = if req.headers().contains_key(header::ORIGIN) {
+                        Err(StatusCode::FORBIDDEN)
+                    } else if !valid {
+                        Err(StatusCode::UNAUTHORIZED)
+                    } else {
+                        Ok(next.run(req).await)
+                    };
+                    let status = response.as_ref().map_or_else(|s| *s, |r| r.status());
+                    if !status.is_success() {
+                        eprintln!("{} HTTP {}", now(), status.as_u16());
                     }
-                    if !valid {
-                        return Err(StatusCode::UNAUTHORIZED);
-                    }
-                    Ok(next.run(req).await)
+                    response
                 }
-            }))
-            .route(
-                "/wake",
-                axum::routing::post(move |headers: axum::http::HeaderMap| async move {
-                    if headers.contains_key(header::ORIGIN)
-                        || !headers
-                            .get("x-launcher-wake")
-                            .is_some_and(|h| h.as_bytes() == wake_token.as_bytes())
-                    {
-                        return StatusCode::FORBIDDEN;
-                    }
-                    tokio::spawn(async move {
-                        let _ = wake.ensure_ready().await;
-                    });
-                    StatusCode::ACCEPTED
-                }),
-            );
-        write_json(
-            &path,
-            &Owner {
-                pid: std::process::id(),
-                port,
-            },
-        )?;
-        eprintln!("Launcher MCP http://127.0.0.1:{port}/mcp");
-        let result = axum::serve(listener, app).await;
-        drop(lock);
+            }));
+        eprintln!("{} START http://127.0.0.1:{port}/mcp", now());
+        #[cfg(windows)]
+        tokio::spawn(async {
+            loop {
+                if let Ok(Ok((ram, count))) = tokio::task::spawn_blocking(stats).await {
+                    eprintln!(
+                        "{} STATS http_ram={:.1}MiB launcher_processes={count}",
+                        now(),
+                        ram as f64 / 1048576.
+                    );
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        axum::serve(self.socket, app).await
+    }
+}
+
+fn now() -> jiff::fmt::strtime::Display<'static> {
+    jiff::Timestamp::now().strftime("%H:%M:%SZ")
+}
+
+struct Logged(Gateway);
+static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+fn safe(name: &str) -> &str {
+    if name.len() <= 160
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c))
+    {
+        name
+    } else {
+        "?"
+    }
+}
+
+type Context = RequestContext<RoleServer>;
+impl ServerHandler for Logged {
+    fn get_info(&self) -> ServerConfig {
+        self.0.get_info()
+    }
+    async fn initialize(
+        &self,
+        params: InitializeRequestParams,
+        ctx: Context,
+    ) -> Result<InitializeResult, ErrorData> {
+        eprintln!("{} initialize", now());
+        self.0.initialize(params, ctx).await
+    }
+    async fn discover(&self, ctx: Context) -> Result<DiscoverResult, ErrorData> {
+        eprintln!("{} server/discover", now());
+        self.0.discover(ctx).await
+    }
+    async fn ping(&self, ctx: Context) -> Result<(), ErrorData> {
+        eprintln!("{} ping", now());
+        self.0.ping(ctx).await
+    }
+    async fn on_cancelled(
+        &self,
+        n: CancelledNotificationParam,
+        ctx: NotificationContext<RoleServer>,
+    ) {
+        eprintln!("{} notifications/cancelled", now());
+        self.0.on_cancelled(n, ctx).await
+    }
+    async fn list_tools(
+        &self,
+        p: Option<PaginatedRequestParams>,
+        ctx: Context,
+    ) -> Result<ListToolsResult, ErrorData> {
+        eprintln!("{} tools/list", now());
+        self.0.list_tools(p, ctx).await
+    }
+    async fn call_tool(
+        &self,
+        params: CallToolRequestParams,
+        context: Context,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let id = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let start = Instant::now();
+        let label = {
+            let name = params.name.as_ref();
+            let target = match name {
+                "call" => "tool",
+                "get_tools" => "prefix",
+                _ => "server",
+            };
+            let target = params
+                .arguments
+                .as_ref()
+                .and_then(|a| a.get(target))
+                .and_then(|v| v.as_str())
+                .map(safe)
+                .unwrap_or("");
+            format!("{} {}", safe(name), target).trim_end().to_owned()
+        };
+        eprintln!("{} #{id} BEGIN {label}", now());
+        let result = self.0.call_tool(params, context).await;
+        let state = match &result {
+            Err(_) => "ERROR",
+            Ok(CallToolResponse::Complete(r)) if r.is_error == Some(true) => "ERROR",
+            _ => "OK",
+        };
+        eprintln!(
+            "{} #{id} {state} {label} {}ms",
+            now(),
+            start.elapsed().as_millis()
+        );
         result
-    }))
+    }
+}
+
+#[cfg(windows)]
+fn stats() -> io::Result<(usize, usize)> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::{
+            Diagnostics::ToolHelp::*,
+            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            Threading::GetCurrentProcess,
+        },
+    };
+    let exe = std::env::current_exe()?;
+    let name = exe.file_name().unwrap_or_default().to_string_lossy();
+    // Only read this process's working set. Count launcher names from the OS snapshot.
+    unsafe {
+        let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        if GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut counters,
+            size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut count = 0;
+        let mut ok = Process32FirstW(snapshot, &mut entry);
+        while ok != 0 {
+            let end = entry
+                .szExeFile
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            if String::from_utf16_lossy(&entry.szExeFile[..end]).eq_ignore_ascii_case(&name) {
+                count += 1;
+            }
+            ok = Process32NextW(snapshot, &mut entry);
+        }
+        CloseHandle(snapshot);
+        Ok((counters.WorkingSetSize, count))
+    }
 }

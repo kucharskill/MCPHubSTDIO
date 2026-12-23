@@ -142,41 +142,19 @@ impl Hub {
     }
 
     pub async fn ready(&self) -> Result<(), String> {
-        self.start_if_needed(true).await
-    }
-
-    pub async fn ensure_ready(&self) -> Result<(), String> {
-        self.start_if_needed(false).await
-    }
-
-    async fn start_if_needed(&self, delegate: bool) -> Result<(), String> {
         let _startup = self.startup.lock().await;
-        let mut delegated = false;
         let mut launcher = match self.probe().await? {
             Probe::Ready => return Ok(()),
             Probe::Starting => None,
-            Probe::Offline | Probe::Occupied if delegate && crate::http::wake_owner(self).await => {
-                delegated = true;
-                None
-            }
             Probe::Offline | Probe::Occupied => {
                 Some(self.spawn_launcher().map_err(|e| e.to_string())?)
             }
         };
-        let started = Instant::now();
-        let deadline = started + STARTUP;
+        let deadline = Instant::now() + STARTUP;
         while Instant::now() < deadline {
             sleep(POLL).await;
             if matches!(self.probe().await?, Probe::Ready) {
                 return Ok(());
-            }
-            if delegated && started.elapsed() >= Duration::from_secs(4) {
-                delegated = false;
-                let lock = lock_file(&self.profile.dir, "hub.lock").map_err(|e| e.to_string())?;
-                if lock.try_lock().is_ok() {
-                    drop(lock);
-                    launcher = Some(self.spawn_launcher().map_err(|e| e.to_string())?);
-                }
             }
             if let Some(child) = &mut launcher
                 && let Some(status) = child.try_wait().map_err(|e| e.to_string())?
