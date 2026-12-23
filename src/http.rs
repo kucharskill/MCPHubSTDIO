@@ -170,7 +170,7 @@ impl Listener {
                         } else if method == axum::http::Method::DELETE {
                             dashboard::event("disconnect", false)
                         } else if method == axum::http::Method::GET {
-                            dashboard::event("HTTP GET", false)
+                            dashboard::event("GET /mcp (SSE)", false)
                         }
                     } else if !status.is_success()
                         || method != axum::http::Method::POST
