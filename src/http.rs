@@ -119,13 +119,17 @@ impl Listener {
         let mut sessions = LocalSessionManager::default();
         sessions.session_config.keep_alive = None;
         let mut config = StreamableHttpServerConfig::default().with_json_response(true);
-        config.session_store = Some(Arc::new(sessions::Store::open(&hub.profile.dir, &auth)?));
+        let store = Arc::new(sessions::Store::open(&hub.profile.dir, &auth)?);
+        config.session_store = Some(store.clone());
         let service = StreamableHttpService::new(
             move || {
-                Ok(Logged(Gateway {
-                    hub: hub.clone(),
-                    session: Uuid::new_v4(),
-                }))
+                Ok(Logged(
+                    Gateway {
+                        hub: hub.clone(),
+                        session: Uuid::new_v4(),
+                    },
+                    store.clone(),
+                ))
             },
             Arc::new(sessions),
             config,
@@ -207,7 +211,7 @@ fn now() -> jiff::fmt::strtime::Display<'static> {
     jiff::Timestamp::now().strftime("%H:%M:%SZ")
 }
 
-struct Logged(Gateway);
+struct Logged(Gateway, Arc<sessions::Store>);
 static SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 fn safe(name: &str) -> &str {
@@ -291,13 +295,15 @@ impl ServerHandler for Logged {
             .and_then(|_| context.extensions.get::<axum::http::request::Parts>())
             .and_then(|p| p.headers.get("mcp-session-id"))
             .and_then(|id| id.to_str().ok())
-            .and_then(|id| Uuid::parse_str(id).ok())
-            .unwrap_or(self.0.session);
+            .and_then(|id| Uuid::parse_str(id).ok());
         let gateway = Gateway {
             hub: self.0.hub.clone(),
-            session,
+            session: session.unwrap_or(self.0.session),
         };
         let result = gateway.call_tool(params, context).await;
+        if let Some(id) = session {
+            self.1.touch(&id.to_string()).await;
+        }
         let state = match &result {
             Err(_) => "ERROR",
             Ok(CallToolResponse::Complete(r)) if r.is_error == Some(true) => "ERROR",

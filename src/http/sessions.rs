@@ -6,11 +6,12 @@ use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::task::spawn_blocking;
 
 const RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+const TOUCH_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 pub(super) struct Store {
     dir: PathBuf,
@@ -49,6 +50,27 @@ impl Store {
     fn path(&self, id: &str) -> PathBuf {
         let key = self.scope.clone().chain_update(id).finalize();
         self.dir.join(format!("{key:x}.json"))
+    }
+
+    // Only completed tool calls count. Never recreate a record after DELETE.
+    pub async fn touch(&self, id: &str) {
+        let path = self.path(id);
+        let update = spawn_blocking(move || -> io::Result<()> {
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let modified = fs::metadata(&path)?.modified()?;
+            if modified.elapsed().is_ok_and(|age| age >= TOUCH_INTERVAL) {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)?
+                    .set_modified(SystemTime::now())?;
+            }
+            Ok(())
+        })
+        .await;
+        if !matches!(update, Ok(Ok(()))) {
+            eprintln!("Could not refresh HTTP session timestamp");
+        }
     }
 }
 
