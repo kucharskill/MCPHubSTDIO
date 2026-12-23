@@ -721,6 +721,18 @@ test('independent stdio and singleton HTTP, live logs and preferred port', async
     assert.equal(initialized.status,202);
     const list=await post('tools/list',{},legacyHeaders);
     assert.deepEqual((await rpc(list)).result.tools.map(t=>t.name),starterTools);
+    const tag = createHash('sha256').update(session).digest('hex').slice(0,8);
+    const sessionHeaders = {...headers,...legacyHeaders};
+    const ended = await fetch(url,{method:'DELETE',headers:sessionHeaders});
+    assert.ok(ended.ok);
+    const expired = await fetch(url+'?secret=DO_NOT_LOG',{headers:{...sessionHeaders,accept:'text/event-stream'}});
+    assert.equal(expired.status,404);
+    assert.equal((await post('ping',{},legacyHeaders)).status,404);
+    await eventually(()=>http.log().includes('HTTP 404 POST /mcp session='+tag));
+    assert.ok(http.log().includes('HTTP 200 POST /mcp session='+tag));
+    assert.ok(http.log().includes('HTTP '+ended.status+' DELETE /mcp session='+tag));
+    assert.ok(http.log().includes('HTTP 404 GET /mcp session='+tag));
+    assert.ok(!http.log().includes(session) && !http.log().includes(token) && !http.log().includes('DO_NOT_LOG'));
     duplicate=httpClient(dir,port,preferred);
     const [exit]=await Promise.race([duplicate.done,delay(4000,-1,{ref:false}).then(()=>[-1])]);
     assert.equal(exit,0);

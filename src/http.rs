@@ -22,6 +22,7 @@ use rmcp::{
     },
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{File, TryLockError},
     io::{self, Write},
@@ -129,6 +130,13 @@ impl Listener {
                     .get(header::AUTHORIZATION)
                     .is_some_and(|h| h.as_bytes() == auth.as_bytes());
                 async move {
+                    let method = req.method().clone();
+                    let path = if req.uri().path() == "/mcp" {
+                        "/mcp"
+                    } else {
+                        "<other>"
+                    };
+                    let session = req.headers().get("mcp-session-id").cloned();
                     let response = if req.headers().contains_key(header::ORIGIN) {
                         Err(StatusCode::FORBIDDEN)
                     } else if !valid {
@@ -137,8 +145,34 @@ impl Listener {
                         Ok(next.run(req).await)
                     };
                     let status = response.as_ref().map_or_else(|s| *s, |r| r.status());
-                    if !status.is_success() {
-                        eprintln!("{} HTTP {}", now(), status.as_u16());
+                    let assigned = response
+                        .as_ref()
+                        .ok()
+                        .and_then(|r| r.headers().get("mcp-session-id"));
+                    if !status.is_success()
+                        || method != axum::http::Method::POST
+                        || assigned.is_some()
+                    {
+                        let tag = session
+                            .as_ref()
+                            .or(assigned)
+                            .map(|id| {
+                                let digest = Sha256::digest(id.as_bytes());
+                                format!(
+                                    "{:02x}{:02x}{:02x}{:02x}",
+                                    digest[0], digest[1], digest[2], digest[3]
+                                )
+                            })
+                            .unwrap_or_else(|| "-".into());
+                        let verb = match method.as_str() {
+                            "GET" | "POST" | "DELETE" | "HEAD" | "OPTIONS" => method.as_str(),
+                            _ => "<other>",
+                        };
+                        eprintln!(
+                            "{} HTTP {} {verb} {path} session={tag}",
+                            now(),
+                            status.as_u16()
+                        );
                     }
                     response
                 }
