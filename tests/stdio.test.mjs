@@ -263,6 +263,16 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     assert.equal(listRequests, 1);
     assert.deepEqual(await c.call('get_tools'), directory);
     assert.equal(listRequests, 1);
+    cfg.mcpServers.echo.instructions = 'Use echo once.';
+    await writeFile(settings, JSON.stringify(cfg));
+    const hints = await c.call('get_tools', {prefix:'echo'});
+    assert.match(hints.content[0].text, /^Instructions \(echo\): Use echo once\.\nTools/);
+    const guided = await c.call('get_tools', {tools:['echo.first','echo.other']});
+    assert.equal(guided.content[0].text.split('Use echo once.').length,2);
+    assert.deepEqual(guided.structuredContent.tools, original.structuredContent.tools);
+    assert.deepEqual(await c.call('get_tools'), directory);
+    // This fixture sets ttlMs to zero, so each explicit lookup refreshes once.
+    assert.equal(listRequests, 3);
     const schema = tools.find(t => t.name === 'add_mcp_as_integration').inputSchema;
     assert.equal(schema.properties.headers.additionalProperties.type, 'string');
     assert.ok(!schema.required.includes('headers'));
@@ -293,7 +303,8 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     assert.equal(fallback.structuredContent.catalogSource, 'last_known');
     assert.deepEqual(JSON.parse(fallback.content[0].text), fallback.structuredContent);
     assert.deepEqual(fallback.structuredContent.tools, catalogResponse('first').tools.map(t => ({ ...t, name: 'echo.' + t.name })));
-    assert.equal(listRequests, 1);
+    assert.deepEqual(fallback.structuredContent.instructions, {echo:'Use echo once.'});
+    assert.equal(listRequests, 3);
     state = 'blocked';
     catalogName = 'second';
     await eventually(() => releaseList);
@@ -436,13 +447,13 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
     assert.deepEqual((await a.request('tools/list')).tools.map(tool => tool.name), starterTools);
     assert.deepEqual((await b.request('tools/list')).tools.map(tool => tool.name), starterTools);
     await writeFile(join(dir, 'sources.json'), JSON.stringify({
-      fixture: { type: 'stdio', env: { KEEP_ME: 'original' }, command: process.execPath, args: [fileURLToPath(new URL('./fixture.mjs', import.meta.url))] },
+      fixture: { type: 'stdio', instructions: 'Use echo once.', env: { KEEP_ME: 'original' }, command: process.execPath, args: [fileURLToPath(new URL('./fixture.mjs', import.meta.url))] },
     }));
     const added = await a.call('add_mcp_as_integration', { server: 'echo', source: 'local:fixture', description: 'Legacy echo' }, 150000);
     assert.equal(added.isError, false, JSON.stringify(added));
     assert.equal(added.structuredContent.liveTools, 1);
     const single = await a.call('get_tools', { tools: ['echo.echo'] });
-    assert.match(single.content[0].text, /^Tools \(1\): echo\.echo\./);
+    assert.match(single.content[0].text, /^Instructions \(echo\): Use echo once\.\nTools \(1\): echo\.echo\./);
     assert.deepEqual(single.structuredContent.tools.map(t => t.name), ['echo.echo']);
     assert.deepEqual(single.structuredContent.tools[0].inputSchema.required, ['text']);
     port = JSON.parse(await readFile(join(dir,'hub-port.json'),'utf8'));
@@ -451,6 +462,7 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
     pid = await eventually(() => hubPid(port));
     const settings = JSON.parse(await readFile(join(dir, 'mcp_settings.json'), 'utf8'));
     const creds = JSON.parse(await readFile(join(dir, 'credentials.json'), 'utf8'));
+    assert.equal(settings.mcpServers.echo.instructions, 'Use echo once.');
     assert.equal(settings.bearerKeys[0].tokenHash, createHash('sha256').update(creds.token).digest('hex'));
     assert.equal((await fetch(`http://127.0.0.1:${port}/api/servers`)).status, 401);
     await a.close(true);
@@ -458,6 +470,7 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
     const catalog = await b.call('get_tools', { tools: ['echo.echo'] });
     assert.equal(catalog.isError, false, JSON.stringify(catalog));
     assert.deepEqual(JSON.parse(catalog.content[0].text), catalog.structuredContent);
+    assert.deepEqual(catalog.structuredContent.instructions, {echo:'Use echo once.'});
     const name = catalog.structuredContent.tools[0].name;
     const result = await b.call('call', { tool: name, arguments: { text: 'alive' } });
     assert.equal(result.isError ?? false, false, JSON.stringify(result));

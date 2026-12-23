@@ -197,6 +197,9 @@ impl Profile {
 }
 
 fn catalog_key(server: &str, mut config: Value) -> io::Result<String> {
+    if let Some(fields) = config.as_object_mut() {
+        fields.remove("instructions");
+    }
     if let Some(options) = config.get_mut("options").and_then(Value::as_object_mut) {
         options.remove("timeout");
         options.remove("maxTotalTimeout");
@@ -216,12 +219,16 @@ fn catalog_key(server: &str, mut config: Value) -> io::Result<String> {
 mod tests {
     use super::*;
     #[test]
-    fn only_timeout_changes_preserve_the_catalog() {
+    fn timeouts_and_instructions_preserve_the_catalog() {
         let key = |config| catalog_key("echo", config).unwrap();
         let base = key(json!({"command":"echo"}));
         assert_eq!(
             base,
             key(json!({"command":"echo","options":{"timeout":1500,"maxTotalTimeout":5000}}))
+        );
+        assert_eq!(
+            base,
+            key(json!({"command":"echo","instructions":"Use echo once."}))
         );
         assert_ne!(base, key(json!({"command":"changed"})));
         assert_ne!(

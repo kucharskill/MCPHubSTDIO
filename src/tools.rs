@@ -357,6 +357,20 @@ impl Gateway {
         } else {
             Value::Object(sources)
         };
+        // Read profile guidance separately from the cached upstream tool definitions.
+        let mut instructions = serde_json::Map::new();
+        let mut guidance = String::new();
+        for p in &prefixes {
+            if let Some(note) = enabled
+                .get(p)
+                .and_then(|cfg| cfg["instructions"].as_str())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                instructions.insert(p.clone(), json!(note));
+                guidance.push_str(&format!("Instructions ({p}): {note}\n"));
+            }
+        }
         if requested.is_empty() {
             let lines: Vec<_> = prefixes
                 .iter()
@@ -364,7 +378,7 @@ impl Gateway {
                 .map(|t| summary(&t.name, t.description.as_deref().unwrap_or_default()))
                 .collect();
             return Ok(text(format!(
-                "Tools ({}, {})\n{}",
+                "{guidance}Tools ({}, {})\n{}",
                 lines.len(),
                 source
                     .as_str()
@@ -382,11 +396,11 @@ impl Gateway {
                 .ok_or_else(|| format!("{name} is absent from the returned catalog"))?;
             tools.push(t);
         }
-        let catalog = json!({"callWith":"call","catalogSource":source,"tools":tools});
+        let mut catalog = json!({"callWith":"call","catalogSource":source,"tools":tools});
         let result = if Self::modern(context) {
             let names = tools.iter().map(|t| t.name.as_ref()).collect::<Vec<&str>>();
             let summary = format!(
-                "Tools ({}): {}. Read response.structuredContent.tools for descriptions and inputSchema. Pass entry.name as tool in call.",
+                "{guidance}Tools ({}): {}. Read response.structuredContent.tools for descriptions and inputSchema. Pass entry.name as tool in call.",
                 names.len(),
                 names.join(", ")
             );
@@ -394,6 +408,9 @@ impl Gateway {
             result.structured_content = Some(catalog);
             result
         } else {
+            if !instructions.is_empty() {
+                catalog["instructions"] = Value::Object(instructions);
+            }
             CallToolResult::structured(catalog)
         };
         Ok(CallToolResponse::Complete(result))
