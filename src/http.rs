@@ -200,7 +200,7 @@ impl Listener {
                     response
                 }
             }));
-        dashboard::start(port);
+        let exit = dashboard::start(port);
         if !dashboard::active() {
             eprintln!("{} START http://127.0.0.1:{port}/mcp", now());
         }
@@ -212,7 +212,12 @@ impl Listener {
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
         });
-        axum::serve(self.socket, app).await
+        let server = axum::serve(self.socket, app).into_future();
+        tokio::pin!(server);
+        if let Some(exit) = exit {
+            tokio::select! {result=&mut server=>return result,Ok(())=exit=>return Ok(())}
+        }
+        server.await
     }
 }
 

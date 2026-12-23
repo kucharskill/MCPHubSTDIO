@@ -40,6 +40,8 @@ Only one HTTP server runs per profile. A second `--http-only` invocation reads t
 
 Use `--http-port` to choose a preferred port. Each start tries that port first, then a free port if necessary. The launcher writes its PID and port to `runtime.json`. The file can outlive the process. Verify the listener before sending credentials and update clients with a fixed URL if the port changes.
 
+In an interactive terminal, the HTTP dashboard fills the window and resizes with it. Scroll with the mouse wheel, arrow keys, `PgUp`, `PgDn`, `Home` or `End`. The header stays in place while rows update. Press `Ctrl+C` to stop the HTTP server and restore the previous screen.
+
 The HTTP console groups calls and connection events by most recent activity. It shows successes, errors, active calls and response times since startup. Counters stay in memory. Every 30 seconds, Windows reports working sets for launchers with the same executable name, this profile's MCPHub and its descendants. An asterisk marks a partial memory total.
 
 Redirect stderr to keep a plain text log with UTC timestamps. Match each tool's `BEGIN` line to its `OK` or `ERROR` line by number. The log omits payloads and traffic from other launchers.

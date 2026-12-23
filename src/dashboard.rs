@@ -3,13 +3,22 @@
 mod processes;
 
 use ratatui::{
-    Terminal, TerminalOptions, Viewport,
+    Terminal,
     backend::CrosstermBackend,
+    crossterm::{
+        cursor::{Hide, Show},
+        event::{
+            self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind,
+            KeyModifiers, MouseEventKind,
+        },
+        execute,
+        terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+    },
     style::{Color, Stylize},
     text::{Line, Span},
     widgets::Paragraph,
 };
-use std::thread;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::HashMap,
     io::{self, IsTerminal},
@@ -69,16 +78,15 @@ impl State {
 }
 
 static PANEL: OnceLock<Mutex<State>> = OnceLock::new();
-static DRAW: OnceLock<thread::Thread> = OnceLock::new();
+static DIRTY: AtomicBool = AtomicBool::new(true);
+static FAILED: AtomicBool = AtomicBool::new(false);
 pub fn active() -> bool {
-    PANEL.get().is_some()
+    PANEL.get().is_some() && !FAILED.load(Ordering::Relaxed)
 }
 fn update(f: impl FnOnce(&mut State)) {
     if let Some(state) = PANEL.get() {
         f(&mut state.lock().unwrap());
-        if let Some(t) = DRAW.get() {
-            t.unpark()
-        }
+        DIRTY.store(true, Ordering::Relaxed);
     }
 }
 pub fn cache(hit: bool) {
@@ -112,47 +120,129 @@ pub fn event(name: &str, error: bool) {
     })
 }
 
-pub fn start(port: u16) {
-    if !io::stderr().is_terminal() || std::env::var_os("TERM").as_deref() == Some("dumb".as_ref()) {
-        return;
-    }
-    let Ok(mut terminal) = Terminal::with_options(
-        CrosstermBackend::new(io::stderr()),
-        TerminalOptions {
-            viewport: Viewport::Inline(21),
-        },
-    ) else {
-        return;
-    };
-    PANEL.get_or_init(Default::default);
-    let start = Instant::now();
-    thread::spawn(move || {
-        DRAW.get_or_init(thread::current);
-        loop {
-            let state = PANEL.get().unwrap().lock().unwrap().clone();
-            if terminal
-                .draw(|frame| {
-                    let area = frame.area();
-                    let lines = render(
-                        &state,
-                        port,
-                        start.elapsed(),
-                        area.width.into(),
-                        area.height.into(),
-                    );
-                    frame.render_widget(Paragraph::new(lines), area);
-                    frame.set_cursor_position((area.x, area.bottom().saturating_sub(1)));
-                })
-                .is_err()
-            {
-                break;
-            }
-            thread::park_timeout(Duration::from_secs(1));
-            thread::sleep(Duration::from_millis(80));
-        }
-    });
+#[derive(Default)]
+struct Scroll {
+    offset: usize,
+    page: usize,
 }
 
+impl Scroll {
+    fn handle(&mut self, event: Event) -> bool {
+        let step = match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
+                KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return false;
+                }
+                KeyCode::Up => -1,
+                KeyCode::Down => 1,
+                KeyCode::PageUp => -(self.page as isize),
+                KeyCode::PageDown => self.page as isize,
+                KeyCode::Home => {
+                    self.offset = 0;
+                    0
+                }
+                KeyCode::End => {
+                    self.offset = usize::MAX;
+                    0
+                }
+                _ => 0,
+            },
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => -3,
+                MouseEventKind::ScrollDown => 3,
+                _ => 0,
+            },
+            _ => 0,
+        };
+        self.offset = self.offset.saturating_add_signed(step);
+        if step != 0 || matches!(event, Event::Resize(..) | Event::Key(_)) {
+            DIRTY.store(true, Ordering::Relaxed);
+        }
+        true
+    }
+}
+
+struct Screen;
+impl Drop for Screen {
+    fn drop(&mut self) {
+        let _ = execute!(
+            io::stderr(),
+            DisableMouseCapture,
+            LeaveAlternateScreen,
+            Show
+        );
+        let _ = disable_raw_mode();
+    }
+}
+
+pub fn start(port: u16) -> Option<tokio::sync::oneshot::Receiver<()>> {
+    if !io::stderr().is_terminal()
+        || !io::stdin().is_terminal()
+        || std::env::var_os("TERM").as_deref() == Some("dumb".as_ref())
+    {
+        return None;
+    }
+    enable_raw_mode().ok()?;
+    let screen = Screen;
+    execute!(io::stderr(), EnterAlternateScreen, EnableMouseCapture, Hide).ok()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stderr())).ok()?;
+    terminal.clear().ok()?;
+    PANEL.get_or_init(Default::default);
+    let (exit, receiver) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let result = run(&mut terminal, port, &exit);
+        drop(terminal);
+        drop(screen);
+        match result {
+            Ok(()) => {
+                let _ = exit.send(());
+            }
+            Err(error) => {
+                FAILED.store(true, Ordering::Relaxed);
+                eprintln!("HTTP dashboard: {error}. Continuing with text logs.");
+            }
+        }
+    });
+    Some(receiver)
+}
+
+fn run(
+    terminal: &mut Terminal<CrosstermBackend<io::Stderr>>,
+    port: u16,
+    exit: &tokio::sync::oneshot::Sender<()>,
+) -> io::Result<()> {
+    let start = Instant::now();
+    let mut next = start;
+    let mut scroll = Scroll::default();
+    while !exit.is_closed() {
+        let now = Instant::now();
+        if DIRTY.swap(false, Ordering::Relaxed) || now >= next {
+            let state = PANEL.get().unwrap().lock().unwrap().clone();
+            terminal.draw(|frame| {
+                let area = frame.area();
+                let lines = render(
+                    &state,
+                    port,
+                    start.elapsed(),
+                    area.width.into(),
+                    area.height.into(),
+                    &mut scroll,
+                );
+                frame.render_widget(Paragraph::new(lines), area);
+            })?;
+            next = now + Duration::from_secs(1);
+        }
+        let until = Instant::now() + Duration::from_millis(80);
+        while Instant::now() < until
+            && event::poll(until.saturating_duration_since(Instant::now()))?
+        {
+            if !scroll.handle(event::read()?) {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
 #[cfg(windows)]
 pub fn sample(hub: &crate::hub::Hub) {
     if let Ok((ram, count, summary)) = processes::snapshot(hub) {
@@ -184,6 +274,7 @@ fn render(
     elapsed: Duration,
     width: usize,
     height: usize,
+    scroll: &mut Scroll,
 ) -> Vec<Line<'static>> {
     let mut rows: Vec<_> = s.rows.iter().collect();
     rows.sort_unstable_by_key(|(_, r)| std::cmp::Reverse(r.order));
@@ -283,13 +374,16 @@ fn render(
         .cyan(),
     );
     let free = height.saturating_sub(lines.len());
-    let take = if rows.len() > free {
+    let take = if rows.len() > free && free > 1 {
         free.saturating_sub(1)
     } else {
         free
     };
     let hidden = rows.len().saturating_sub(take);
-    for (name, r) in rows.into_iter().take(take) {
+    scroll.page = take;
+    scroll.offset = scroll.offset.min(hidden);
+    let total = rows.len();
+    for (name, r) in rows.into_iter().skip(scroll.offset).take(take) {
         let color = if r.running > 0 {
             Color::Yellow
         } else if r.last_error {
@@ -316,8 +410,15 @@ fn render(
         }
         lines.push(Line::from(spans))
     }
-    if hidden > 0 {
-        lines.push(Line::from(format!(" +{hidden} more operations")).dark_gray())
+    if hidden > 0 && free > 1 {
+        lines.push(
+            Line::from(format!(
+                " {}-{}/{total}  ({hidden} hidden)  ↑↓  PgUp/PgDn  Home/End",
+                scroll.offset + 1,
+                scroll.offset + take
+            ))
+            .dark_gray(),
+        )
     }
     lines
 }
@@ -338,7 +439,7 @@ mod tests {
         s.begin("HTTP 401");
         s.finish("HTTP 401", true, None);
         s.finish("x.run", true, Some(Duration::from_millis(80)));
-        let lines = render(&s, 31322, Duration::ZERO, 80, 21);
+        let lines = render(&s, 31322, Duration::ZERO, 80, 21, &mut Scroll::default());
         assert!(lines[5].to_string().contains("75%"));
         assert!(lines[4].to_string().contains("60ms"));
         let row = lines[7].to_string();
@@ -355,11 +456,56 @@ mod tests {
         for i in 0..10 {
             s.begin(&format!("tool{i}"));
         }
-        let lines = render(&s, 31322, Duration::ZERO, 48, 6);
+        let lines = render(&s, 31322, Duration::ZERO, 48, 6, &mut Scroll::default());
         assert_eq!(lines.len(), 6);
         assert!(lines[3].to_string().contains("tool9"));
         assert_eq!(lines[3].spans[1].style.fg, Some(Color::Yellow));
-        assert!(lines[5].to_string().contains("+8 more"));
+        assert!(lines[5].to_string().contains("8 hidden"));
         assert!(lines[3].width() <= 48);
+    }
+
+    #[test]
+    fn scroll_tracks_position_across_live_sort_and_resize() {
+        use ratatui::crossterm::event::{KeyEvent, MouseEvent};
+        let mut s = State::default();
+        for i in 0..15 {
+            s.begin(&format!("item{i}"));
+        }
+        let mut scroll = Scroll::default();
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let wheel = |kind| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let view =
+            |s: &State, scroll: &mut Scroll| render(s, 31322, Duration::ZERO, 80, 12, scroll);
+        let first = view(&s, &mut scroll);
+        assert_eq!(scroll.page, 4);
+        scroll.handle(key(KeyCode::PageDown));
+        let second = view(&s, &mut scroll);
+        assert_eq!(&first[..7], &second[..7]);
+        assert!(second[7].to_string().contains("item10 "));
+        s.begin("new");
+        assert!(view(&s, &mut scroll)[7].to_string().contains("item11 "));
+        scroll.handle(wheel(MouseEventKind::ScrollDown));
+        assert_eq!(scroll.offset, 7);
+        scroll.handle(wheel(MouseEventKind::ScrollUp));
+        scroll.handle(key(KeyCode::Up));
+        assert_eq!(scroll.offset, 3);
+        scroll.handle(key(KeyCode::End));
+        assert!(view(&s, &mut scroll)[11].to_string().contains("13-16/16"));
+        scroll.handle(Event::Resize(100, 30));
+        let full = render(&s, 31322, Duration::ZERO, 100, 30, &mut scroll);
+        assert_eq!(scroll.offset, 0);
+        assert_eq!(full.len(), 23);
+        assert!(full[7].to_string().contains("new"));
+        assert!(!scroll.handle(Event::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL
+        ))));
     }
 }
