@@ -3,7 +3,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { randomUUID, createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, utimes, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -686,7 +686,19 @@ function httpClient(dir, port, preferred = 31322) {
 
 test('independent stdio and singleton HTTP, live logs and preferred port', async () => {
   const dir = await profile();
-  const backend = createServer((req, res) => res.end(JSON.stringify({nodeId:'fixture',appliedVersion:0,status:'ready',success:true})));
+  const handles = [];
+  const backend = createServer(async (req, res) => {
+    res.setHeader('content-type','application/json');
+    if (req.url !== '/mcp/echo') return res.end(JSON.stringify({nodeId:'fixture',appliedVersion:0,status:'ready',success:true}));
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const {id,method} = JSON.parse(Buffer.concat(chunks).toString());
+    if (method === 'tools/call') handles.push(req.headers['x-mcphub-state-id']);
+    const result = method === 'server/discover'
+      ? {resultType:'complete',supportedVersions:[modern],serverInfo:info,capabilities:{tools:{}},ttlMs:0,cacheScope:'private'}
+      : {resultType:'complete',content:[{type:'text',text:'ok'}]};
+    res.end(JSON.stringify({jsonrpc:'2.0',id,result}));
+  });
   const port = await listen(backend);
   const blocker = createServer((req,res)=>res.end('occupied'));
   const preferred = await listen(blocker);
@@ -706,8 +718,9 @@ test('independent stdio and singleton HTTP, live logs and preferred port', async
     assert.notEqual(token,(await read('credentials')).token);
     let url = 'http://127.0.0.1:'+first.port+'/mcp';
     const headers = {authorization:'Bearer '+token,'content-type':'application/json',accept:'application/json, text/event-stream'};
+    let requestId = 0;
     const post = (method,params,extra={})=>fetch(url,{method:'POST',headers:{...headers,...extra},
-      body:JSON.stringify({jsonrpc:'2.0',id:1,method,params}),signal:AbortSignal.timeout(4000)});
+      body:JSON.stringify({jsonrpc:'2.0',id:++requestId,method,params}),signal:AbortSignal.timeout(4000)});
     assert.equal((await post('ping',{}, {authorization:'Bearer wrong'})).status,401);
     assert.equal((await post('ping',{}, {origin:'https://example.com'})).status,403);
     const init=await post('initialize',{protocolVersion:legacy,capabilities:{},clientInfo:info});
@@ -760,19 +773,57 @@ test('independent stdio and singleton HTTP, live logs and preferred port', async
     assert.match(http.log(),/initialize/);
     assert.match(http.log(),/tools\/list/);
     assert.match(http.log(),/server\/discover/);
-    const beforeRestart = await post('initialize',{protocolVersion:legacy,capabilities:{},clientInfo:info});
+    const settings = await read('mcp_settings');
+    settings.mcpServers.echo = {description:'Echo fixture'};
+    await writeFile(join(dir,'mcp_settings.json'),JSON.stringify(settings));
+    const beforeRestart = await post('initialize',{protocolVersion:legacy,capabilities:{},clientInfo:info,_meta:{secret:'DO_NOT_STORE'}});
     const previous = beforeRestart.headers.get('mcp-session-id');
     assert.ok(previous);
     await rpc(beforeRestart);
+    const restored = {...legacyHeaders,'mcp-session-id':previous};
+    assert.equal((await fetch(url,{method:'POST',headers:{...headers,...restored},
+      body:JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})})).status,202);
+    const echo = async () => {
+      const reply = await rpc(await post('tools/call',{name:'call',arguments:{tool:'echo.test',arguments:{}}},restored));
+      assert.equal(reply.result?.content[0].text,'ok',JSON.stringify(reply));
+    };
+    await echo();
+    assert.deepEqual(handles,[previous]);
+    const records = join(dir,'http-sessions');
+    const files = await readdir(records);
+    assert.equal(files.length,1);
+    const saved = join(records,files[0]);
+    const snapshot = await readFile(saved,'utf8');
+    for (const secret of [token,previous,'DO_NOT_STORE']) assert.ok(!snapshot.includes(secret));
     await http.close();
     http=httpClient(dir,port,preferred);
     assert.equal((await http.ready()).port,preferred);
     url='http://127.0.0.1:'+preferred+'/mcp';
-    const stale = {...legacyHeaders,'mcp-session-id':previous};
-    for (let attempt=0;attempt<2;attempt++) {
-      assert.equal((await fetch(url,{headers:{...headers,...stale,accept:'text/event-stream'}})).status,404);
-    }
-    assert.equal((await post('ping',{},stale)).status,404);
+    const stream = await fetch(url,{headers:{...headers,...restored,accept:'text/event-stream'},signal:AbortSignal.timeout(4000)});
+    assert.equal(stream.status,200);
+    await stream.body.cancel();
+    await echo();
+    assert.deepEqual(handles,[previous,previous]);
+    await http.close();
+    http=httpClient(dir,port,preferred);
+    await http.ready();
+    await Promise.all([echo(),echo()]);
+    assert.deepEqual(handles,[previous,previous,previous,previous]);
+    await http.close();
+    const rotated = randomUUID().replaceAll('-','').repeat(2);
+    await writeFile(join(dir,'http-token.json'),JSON.stringify(rotated));
+    http=httpClient(dir,port,preferred);
+    await http.ready();
+    assert.equal((await post('ping',{},restored)).status,401);
+    assert.equal((await post('ping',{},{...restored,authorization:'Bearer '+rotated})).status,404);
+    await http.close();
+    await writeFile(join(dir,'http-token.json'),JSON.stringify(token));
+    await utimes(saved, new Date(0), new Date(0));
+    http=httpClient(dir,port,preferred);
+    await http.ready();
+    assert.equal((await post('ping',{},restored)).status,404);
+    assert.equal(existsSync(saved),false);
+    assert.equal((await post('ping',{},legacyHeaders)).status,404);
     const fresh = await post('initialize',{protocolVersion:legacy,capabilities:{},clientInfo:info});
     const current = fresh.headers.get('mcp-session-id');
     assert.ok(current && current !== previous);

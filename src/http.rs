@@ -1,3 +1,5 @@
+mod sessions;
+
 use crate::{
     hub::Hub,
     profile::{lock_file, read_json, write_json},
@@ -116,6 +118,8 @@ impl Listener {
         // Keep the session until the client sends DELETE or the listener exits.
         let mut sessions = LocalSessionManager::default();
         sessions.session_config.keep_alive = None;
+        let mut config = StreamableHttpServerConfig::default().with_json_response(true);
+        config.session_store = Some(Arc::new(sessions::Store::open(&hub.profile.dir, &auth)?));
         let service = StreamableHttpService::new(
             move || {
                 Ok(Logged(Gateway {
@@ -124,7 +128,7 @@ impl Listener {
                 }))
             },
             Arc::new(sessions),
-            StreamableHttpServerConfig::default().with_json_response(true),
+            config,
         );
         let app = Router::new()
             .route_service("/mcp", service)
@@ -279,7 +283,21 @@ impl ServerHandler for Logged {
             format!("{} {}", safe(name), target).trim_end().to_owned()
         };
         eprintln!("{} #{id} BEGIN {label}", now());
-        let result = self.0.call_tool(params, context).await;
+        // Only session-based requests have an ID validated by rmcp. Reuse it
+        // as the upstream state handle, including after a session restore.
+        let session = context
+            .protocol_version()
+            .filter(|v| v.has_initialize())
+            .and_then(|_| context.extensions.get::<axum::http::request::Parts>())
+            .and_then(|p| p.headers.get("mcp-session-id"))
+            .and_then(|id| id.to_str().ok())
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .unwrap_or(self.0.session);
+        let gateway = Gateway {
+            hub: self.0.hub.clone(),
+            session,
+        };
+        let result = gateway.call_tool(params, context).await;
         let state = match &result {
             Err(_) => "ERROR",
             Ok(CallToolResponse::Complete(r)) if r.is_error == Some(true) => "ERROR",
