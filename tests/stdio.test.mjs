@@ -723,6 +723,13 @@ test('independent stdio and singleton HTTP, live logs and preferred port', async
     assert.deepEqual((await rpc(list)).result.tools.map(t=>t.name),starterTools);
     const tag = createHash('sha256').update(session).digest('hex').slice(0,8);
     const sessionHeaders = {...headers,...legacyHeaders};
+    if (process.env.HUB_TEST_LONG_IDLE === '1') {
+      const stream = await fetch(url,{headers:{...sessionHeaders,accept:'text/event-stream'}});
+      assert.equal(stream.status,200);
+      await delay(310_000);
+      assert.equal((await post('ping',{},legacyHeaders)).status,200);
+      await stream.body.cancel();
+    }
     const ended = await fetch(url,{method:'DELETE',headers:sessionHeaders});
     assert.ok(ended.ok);
     const expired = await fetch(url+'?secret=DO_NOT_LOG',{headers:{...sessionHeaders,accept:'text/event-stream'}});
@@ -753,10 +760,28 @@ test('independent stdio and singleton HTTP, live logs and preferred port', async
     assert.match(http.log(),/initialize/);
     assert.match(http.log(),/tools\/list/);
     assert.match(http.log(),/server\/discover/);
+    const beforeRestart = await post('initialize',{protocolVersion:legacy,capabilities:{},clientInfo:info});
+    const previous = beforeRestart.headers.get('mcp-session-id');
+    assert.ok(previous);
+    await rpc(beforeRestart);
     await http.close();
     http=httpClient(dir,port,preferred);
     assert.equal((await http.ready()).port,preferred);
     url='http://127.0.0.1:'+preferred+'/mcp';
+    const stale = {...legacyHeaders,'mcp-session-id':previous};
+    for (let attempt=0;attempt<2;attempt++) {
+      assert.equal((await fetch(url,{headers:{...headers,...stale,accept:'text/event-stream'}})).status,404);
+    }
+    assert.equal((await post('ping',{},stale)).status,404);
+    const fresh = await post('initialize',{protocolVersion:legacy,capabilities:{},clientInfo:info});
+    const current = fresh.headers.get('mcp-session-id');
+    assert.ok(current && current !== previous);
+    await rpc(fresh);
+    const renewed = {...sessionHeaders,'mcp-session-id':current};
+    assert.equal((await fetch(url,{method:'POST',headers:renewed,
+      body:JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})})).status,202);
+    assert.deepEqual((await rpc(await post('tools/list',{},renewed))).result.tools.map(t=>t.name),starterTools);
+    assert.ok((await fetch(url,{method:'DELETE',headers:renewed})).ok);
     const inventory=await post('tools/call',{...meta,name:'get_tools',arguments:{}},{...modernHeaders,'mcp-method':'tools/call','mcp-name':'get_tools'});
     assert.equal(inventory.status,200,await inventory.clone().text());
     assert.ok((await rpc(inventory)).result.content.length);

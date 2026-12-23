@@ -112,6 +112,10 @@ impl Listener {
     pub async fn serve(self, hub: Hub) -> io::Result<()> {
         let port = self.socket.local_addr()?.port();
         let auth = self.auth;
+        // An open SSE subscription can stay idle between tool calls for hours.
+        // Keep the session until the client sends DELETE or the listener exits.
+        let mut sessions = LocalSessionManager::default();
+        sessions.session_config.keep_alive = None;
         let service = StreamableHttpService::new(
             move || {
                 Ok(Logged(Gateway {
@@ -119,7 +123,7 @@ impl Listener {
                     session: Uuid::new_v4(),
                 }))
             },
-            Arc::new(LocalSessionManager::default()),
+            Arc::new(sessions),
             StreamableHttpServerConfig::default().with_json_response(true),
         );
         let app = Router::new()
