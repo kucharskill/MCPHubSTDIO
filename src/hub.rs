@@ -70,12 +70,12 @@ impl Hub {
     }
 
     pub fn url(&self, path: &str) -> String {
-        format!(
-            "http://127.0.0.1:{}{path}",
-            self.port.load(Ordering::Relaxed)
-        )
+        format!("http://127.0.0.1:{}{path}", self.current_port())
     }
 
+    pub fn current_port(&self) -> u16 {
+        self.port.load(Ordering::Relaxed)
+    }
     pub fn verified(&self) -> bool {
         self.verified.load(Ordering::Relaxed)
     }

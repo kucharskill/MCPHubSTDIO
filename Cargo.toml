@@ -7,6 +7,7 @@ license = "MIT"
 repository = "https://github.com/kucharskill/MCPHubSTDIO"
 
 [dependencies]
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 process-wrap = { version = "11", features = ["tokio1"] }
@@ -20,7 +21,7 @@ tokio = { version = "1", features = ["rt", "macros", "process", "io-std", "io-ut
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinHttp", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinHttp", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
 
 [profile.release]
 opt-level = "s"

@@ -1,5 +1,6 @@
 mod catalog;
 mod cli;
+mod dashboard;
 mod diagnostics;
 mod http;
 mod hub;
@@ -96,7 +97,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let background = hub.clone();
     tokio::spawn(async move {
         if let Err(error) = background.ready().await {
-            eprintln!("MCPHub startup: {error}");
+            if dashboard::active() {
+                dashboard::event("hub/start", true)
+            } else {
+                eprintln!("MCPHub startup: {error}");
+            }
         }
     });
     if let Some(listener) = listener {

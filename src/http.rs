@@ -1,4 +1,5 @@
 mod sessions;
+use crate::dashboard;
 
 use crate::{
     hub::Hub,
@@ -121,6 +122,8 @@ impl Listener {
         let mut config = StreamableHttpServerConfig::default().with_json_response(true);
         let store = Arc::new(sessions::Store::open(&hub.profile.dir, &auth)?);
         config.session_store = Some(store.clone());
+        #[cfg(windows)]
+        let monitor = hub.clone();
         let service = StreamableHttpService::new(
             move || {
                 Ok(Logged(
@@ -161,7 +164,15 @@ impl Listener {
                         .as_ref()
                         .ok()
                         .and_then(|r| r.headers().get("mcp-session-id"));
-                    if !status.is_success()
+                    if dashboard::active() {
+                        if !status.is_success() {
+                            dashboard::event(&format!("HTTP {}", status.as_u16()), true)
+                        } else if method == axum::http::Method::DELETE {
+                            dashboard::event("disconnect", false)
+                        } else if method == axum::http::Method::GET {
+                            dashboard::event("HTTP GET", false)
+                        }
+                    } else if !status.is_success()
                         || method != axum::http::Method::POST
                         || assigned.is_some()
                     {
@@ -189,17 +200,15 @@ impl Listener {
                     response
                 }
             }));
-        eprintln!("{} START http://127.0.0.1:{port}/mcp", now());
+        dashboard::start(port);
+        if !dashboard::active() {
+            eprintln!("{} START http://127.0.0.1:{port}/mcp", now());
+        }
         #[cfg(windows)]
-        tokio::spawn(async {
+        tokio::spawn(async move {
             loop {
-                if let Ok(Ok((ram, count))) = tokio::task::spawn_blocking(stats).await {
-                    eprintln!(
-                        "{} STATS http_ram={:.1}MiB launcher_processes={count}",
-                        now(),
-                        ram as f64 / 1048576.
-                    );
-                }
+                let hub = monitor.clone();
+                let _ = tokio::task::spawn_blocking(move || dashboard::sample(&hub)).await;
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
         });
@@ -236,23 +245,42 @@ impl ServerHandler for Logged {
         params: InitializeRequestParams,
         ctx: Context,
     ) -> Result<InitializeResult, ErrorData> {
-        eprintln!("{} initialize", now());
-        self.0.initialize(params, ctx).await
+        if !dashboard::active() {
+            eprintln!("{} initialize", now());
+        }
+        let op = dashboard::begin("initialize");
+        let result = self.0.initialize(params, ctx).await;
+        op.end(result.is_err());
+        result
     }
     async fn discover(&self, ctx: Context) -> Result<DiscoverResult, ErrorData> {
-        eprintln!("{} server/discover", now());
-        self.0.discover(ctx).await
+        if !dashboard::active() {
+            eprintln!("{} server/discover", now());
+        }
+        let op = dashboard::begin("server/discover");
+        let result = self.0.discover(ctx).await;
+        op.end(result.is_err());
+        result
     }
     async fn ping(&self, ctx: Context) -> Result<(), ErrorData> {
-        eprintln!("{} ping", now());
-        self.0.ping(ctx).await
+        if !dashboard::active() {
+            eprintln!("{} ping", now());
+        }
+        let op = dashboard::begin("ping");
+        let result = self.0.ping(ctx).await;
+        op.end(result.is_err());
+        result
     }
     async fn on_cancelled(
         &self,
         n: CancelledNotificationParam,
         ctx: NotificationContext<RoleServer>,
     ) {
-        eprintln!("{} notifications/cancelled", now());
+        if dashboard::active() {
+            dashboard::event("notifications/cancelled", false)
+        } else {
+            eprintln!("{} notifications/cancelled", now());
+        }
         self.0.on_cancelled(n, ctx).await
     }
     async fn list_tools(
@@ -260,8 +288,13 @@ impl ServerHandler for Logged {
         p: Option<PaginatedRequestParams>,
         ctx: Context,
     ) -> Result<ListToolsResult, ErrorData> {
-        eprintln!("{} tools/list", now());
-        self.0.list_tools(p, ctx).await
+        if !dashboard::active() {
+            eprintln!("{} tools/list", now());
+        }
+        let op = dashboard::begin("tools/list");
+        let result = self.0.list_tools(p, ctx).await;
+        op.end(result.is_err());
+        result
     }
     async fn call_tool(
         &self,
@@ -286,7 +319,14 @@ impl ServerHandler for Logged {
                 .unwrap_or("");
             format!("{} {}", safe(name), target).trim_end().to_owned()
         };
-        eprintln!("{} #{id} BEGIN {label}", now());
+        let op = dashboard::begin(
+            label
+                .strip_prefix("call ")
+                .unwrap_or_else(|| safe(params.name.as_ref())),
+        );
+        if !dashboard::active() {
+            eprintln!("{} #{id} BEGIN {label}", now());
+        }
         // Only session-based requests have an ID validated by rmcp. Reuse it
         // as the upstream state handle, including after a session restore.
         let session = context
@@ -309,58 +349,14 @@ impl ServerHandler for Logged {
             Ok(CallToolResponse::Complete(r)) if r.is_error == Some(true) => "ERROR",
             _ => "OK",
         };
-        eprintln!(
-            "{} #{id} {state} {label} {}ms",
-            now(),
-            start.elapsed().as_millis()
-        );
+        op.end(state == "ERROR");
+        if !dashboard::active() {
+            eprintln!(
+                "{} #{id} {state} {label} {}ms",
+                now(),
+                start.elapsed().as_millis()
+            );
+        }
         result
-    }
-}
-
-#[cfg(windows)]
-fn stats() -> io::Result<(usize, usize)> {
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
-        System::{
-            Diagnostics::ToolHelp::*,
-            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
-            Threading::GetCurrentProcess,
-        },
-    };
-    let exe = std::env::current_exe()?;
-    let name = exe.file_name().unwrap_or_default().to_string_lossy();
-    // Only read this process's working set. Count launcher names from the OS snapshot.
-    unsafe {
-        let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
-        if GetProcessMemoryInfo(
-            GetCurrentProcess(),
-            &mut counters,
-            size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ) == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snapshot == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-        let mut count = 0;
-        let mut ok = Process32FirstW(snapshot, &mut entry);
-        while ok != 0 {
-            let end = entry
-                .szExeFile
-                .iter()
-                .position(|c| *c == 0)
-                .unwrap_or(entry.szExeFile.len());
-            if String::from_utf16_lossy(&entry.szExeFile[..end]).eq_ignore_ascii_case(&name) {
-                count += 1;
-            }
-            ok = Process32NextW(snapshot, &mut entry);
-        }
-        CloseHandle(snapshot);
-        Ok((counters.WorkingSetSize, count))
     }
 }

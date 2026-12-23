@@ -69,7 +69,11 @@ impl Store {
         })
         .await;
         if !matches!(update, Ok(Ok(()))) {
-            eprintln!("Could not refresh HTTP session timestamp");
+            if crate::dashboard::active() {
+                crate::dashboard::event("session/update", true)
+            } else {
+                eprintln!("Could not refresh HTTP session timestamp");
+            }
         }
     }
 }
