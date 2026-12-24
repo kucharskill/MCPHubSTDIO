@@ -23,6 +23,7 @@ struct Options {
     profile_dir: Option<PathBuf>,
     port: Option<u16>,
     launch_hub: bool,
+    restart_hub: bool,
     http_only: bool,
     http_port: Option<u16>,
 }
@@ -34,7 +35,7 @@ fn options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
         match arg.to_str() {
             Some("--help" | "-h") => {
                 println!(
-                    "Usage: mcphub-stdio [--profile-dir PATH] [--port PORT] [--http-port PORT] [--http-only]"
+                    "Usage: mcphub-stdio [--profile-dir PATH] [--port PORT] [--http-port PORT] [--http-only | --restart-hub]\n--restart-hub interrupts all MCP operations and clears tool catalogs."
                 );
                 return Ok(None);
             }
@@ -62,9 +63,15 @@ fn options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
                     options.http_port = Some(port);
                 }
             }
+            Some("--restart-hub") => options.restart_hub = true,
             Some("--launch-hub") => options.launch_hub = true,
             _ => return Err("Unknown argument. See --help.".into()),
         }
+    }
+    if options.restart_hub
+        && (options.launch_hub || options.http_only || options.http_port.is_some())
+    {
+        return Err("--restart-hub cannot be combined with server modes".into());
     }
     Ok(Some(options))
 }
@@ -79,6 +86,29 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let profile = Profile::open(dir, options.port.unwrap_or(profile::DEFAULT_PORT))?;
     let hub = Hub::new(profile)?;
+    if options.restart_hub {
+        #[cfg(windows)]
+        {
+            // A detached npx must not keep the caller's redirected pipes open.
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+            for handle in [
+                io::stdin().as_raw_handle(),
+                io::stdout().as_raw_handle(),
+                io::stderr().as_raw_handle(),
+            ] {
+                if !handle.is_null()
+                    && handle != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE
+                {
+                    unsafe {
+                        SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+                    }
+                }
+            }
+        }
+        println!("{}", hub.restart().await.map_err(io::Error::other)?);
+        return Ok(());
+    }
     if options.launch_hub {
         hub.launch().await.map_err(io::Error::other)?;
         return Ok(());

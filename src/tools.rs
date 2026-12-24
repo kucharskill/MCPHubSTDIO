@@ -274,6 +274,11 @@ impl Gateway {
         .with_annotations(ToolAnnotations::new().read_only(true));
         Arc::make_mut(&mut discovery.input_schema)
             .insert("not".into(), json!({"required":["prefix","tools"]}));
+        let mut reload=tool("reload_integration","Pass server to reload one integration. Only on explicit request, pass all=true alone to restart MCPHub for the entire profile. This interrupts active MCP operations and clears tool catalogs. On-demand integrations stay lazy.", json!({"server":server,"all":{"type":"boolean","const":true}}),&[]).with_annotations(ToolAnnotations::new().destructive(true));
+        Arc::make_mut(&mut reload.input_schema).insert(
+            "oneOf".into(),
+            json!([{"required":["server"]},{"required":["all"]}]),
+        );
         vec![
             discovery,
             tool("call","Run a tool by its full name (prefix.name) with arguments from get_tools.",json!({"tool":{"type":"string"},"arguments":{"type":"object"}}),&["tool"]),
@@ -281,8 +286,7 @@ impl Gateway {
                 json!({"server":server,"source":{"type":"string","description":"npm:<package>, uvx:<package>, local:<alias> or Streamable HTTP URL"},"description":{"type":"string"},
                     "headers":{"type":"object","additionalProperties":{"type":"string"},"description":"Optional HTTP headers for URL sources only. Clients can record arguments. Keep secrets out of chat and use a local alias or the hub API for credentials."}}), &["server","source","description"])
                 .with_annotations(ToolAnnotations::new().destructive(false)),
-            tool("reload_integration", "Reconnect a registered integration and fetch its current tool catalog.",
-                json!({"server":server}), &["server"]),
+            reload,
             tool("remove_integration", "Remove a registered integration from this hub profile.",
                 json!({"server":server}), &["server"])
                 .with_annotations(ToolAnnotations::new().destructive(true)),
@@ -517,7 +521,16 @@ impl Gateway {
                 self.change_result(server, "added", tools.len())
             }
             "reload_integration" => {
-                let target: Target = parse(params.arguments)?;
+                let args = params.arguments.unwrap_or_default();
+                if args.len() != 1 {
+                    return Err("Provide server or all=true, never both".into());
+                }
+                if args.get("all") == Some(&Value::Bool(true)) {
+                    return Ok(CallToolResponse::Complete(CallToolResult::structured(
+                        self.hub.restart().await?,
+                    )));
+                }
+                let target: Target = parse(Some(args))?;
                 let server = server_name(&target.server)?;
                 if cli::registry(&self.hub.profile).is_ok_and(|r| r.contains_key(server)) {
                     return Err("CLI definitions are read from cli_settings.json on each request. Edit that file directly.".into());

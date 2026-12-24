@@ -124,6 +124,7 @@ impl Listener {
         config.session_store = Some(store.clone());
         #[cfg(windows)]
         let monitor = hub.clone();
+        let panel = hub.clone();
         let service = StreamableHttpService::new(
             move || {
                 Ok(Logged(
@@ -200,7 +201,7 @@ impl Listener {
                     response
                 }
             }));
-        let exit = dashboard::start(port);
+        let exit = dashboard::start(port, panel);
         if !dashboard::active() {
             eprintln!("{} START http://127.0.0.1:{port}/mcp", now());
         }

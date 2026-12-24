@@ -224,6 +224,9 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     assert.match(tools[0].description, /Skip get_tools\(\{\}\) unless/);
     assert.doesNotMatch(tools[0].description, /Echo fixture|catalog_only/);
     assert.match(tools[0].description, /response\.structuredContent\.tools/);
+    const restart = tools.find(t=>t.name==='reload_integration');
+    assert.equal(restart.inputSchema.properties.all.const,true);
+    assert.equal(restart.inputSchema.oneOf.length,2);
     const directory = await c.call('get_tools');
     assert.equal(directory.content[0].text, 'Available integration prefixes (2)\n[02] `catalog_only`\n[01] `echo`: Echo fixture');
     const readLogs=async args=>JSON.parse((await c.call('logs', args)).content[0].text);
@@ -273,6 +276,12 @@ test('local discovery, background refresh and bounded catalog retries', async ()
     assert.deepEqual(await c.call('get_tools'), directory);
     // This fixture sets ttlMs to zero, so each explicit lookup refreshes once.
     assert.equal(listRequests, 3);
+    if(process.platform==='win32'){
+      const refused=await c.call('reload_integration',{all:true});
+      assert.equal(refused.isError,true);
+      assert.match(refused.content[0].text,/Nothing stopped/);
+      assert.equal(hubPid(port),process.pid);
+    }
     const schema = tools.find(t => t.name === 'add_mcp_as_integration').inputSchema;
     assert.equal(schema.properties.headers.additionalProperties.type, 'string');
     assert.ok(!schema.required.includes('headers'));
@@ -427,7 +436,7 @@ function hubPid(port) {
 
 test('one real MCPHub survives the first client and administers a legacy stdio backend', {
   skip: process.env.HUB_TEST_LIVE !== '1',
-  timeout: 240000,
+  timeout: 540000,
 }, async () => {
   const dir = await profile();
   let credentialLeak = false;
@@ -511,6 +520,34 @@ test('one real MCPHub survives the first client and administers a legacy stdio b
     assert.deepEqual(updated, settings.mcpServers.echo);
     const fresh = await b.call('get_tools', { tools: ['echo.fresh'] });
     assert.equal(fresh.structuredContent.tools[0].name, 'echo.fresh');
+    for (const invalid of [{}, {all:false}, {all:'true'}, {server:'echo',all:true}, {all:true,extra:1}]) {
+      assert.equal((await b.call('reload_integration',invalid)).isError,true);
+    }
+    const sentinel = join(dir,'catalog','unrelated.json');
+    await writeFile(sentinel,'{}');
+    for (const mode of ['mcp','cli']) {
+      const old = pid;
+      assert.equal(hubPid(port),old);
+      const restarted = mode==='mcp'
+        ? (await b.call('reload_integration',{all:true},150000)).structuredContent
+        : JSON.parse(execFileSync(binary,['--profile-dir',dir,'--port',String(preferred),'--restart-hub'],{
+          env:{...env,TEMP:dir,TMP:dir,TMPDIR:dir},encoding:'utf8',windowsHide:true,timeout:150000
+        }));
+      port = JSON.parse(await readFile(join(dir,'hub-port.json'),'utf8'));
+      pid = hubPid(port);
+      assert.ok(pid && pid!==old);
+      assert.equal(restarted?.previousPid,old);
+      assert.equal(restarted.status,'restarted');
+      assert.equal(restarted.port,port);
+      assert.equal(await readFile(sentinel,'utf8'),'{}');
+      assert.deepEqual((await readdir(join(dir,'catalog'))).filter(n=>/^[a-f0-9]{64}\.json$/.test(n)),[]);
+      assert.equal(hubPid(owner.port),owner.pid);
+      assert.equal(JSON.parse(await readFile(join(dir,'http-token.json'),'utf8')),bearer);
+      assert.equal(JSON.parse(await readFile(join(dir,'credentials.json'),'utf8')).token,creds.token);
+      assert.equal(credentialLeak,false);
+      const after = await b.call('get_tools',{tools:['echo.echo']},30000);
+      assert.equal(after.structuredContent?.catalogSource,'live');
+    }
     const removed = await b.call('remove_integration', { server: 'echo' });
     assert.equal(removed.structuredContent.status, 'removed', JSON.stringify(removed));
   } finally {

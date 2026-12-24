@@ -1,3 +1,4 @@
+mod restart;
 use crate::profile::{Profile, lock_file, read_json, write_json};
 use reqwest::{Client, Method, StatusCode};
 use serde_json::Value;
@@ -143,6 +144,9 @@ impl Hub {
 
     pub async fn ready(&self) -> Result<(), String> {
         let _startup = self.startup.lock().await;
+        self.ensure_ready().await
+    }
+    async fn ensure_ready(&self) -> Result<(), String> {
         let mut launcher = match self.probe().await? {
             Probe::Ready => return Ok(()),
             Probe::Starting => None,

@@ -1,6 +1,6 @@
 //! In-memory HTTP activity. The renderer never runs on the request thread.
 #[cfg(windows)]
-mod processes;
+pub(crate) mod processes;
 
 use ratatui::{
     Terminal,
@@ -44,6 +44,7 @@ struct State {
     hits: u64,
     misses: u64,
     resources: String,
+    restart: Option<String>,
 }
 impl State {
     fn touch(&mut self, name: &str) -> &mut Row {
@@ -175,7 +176,7 @@ impl Drop for Screen {
     }
 }
 
-pub fn start(port: u16) -> Option<tokio::sync::oneshot::Receiver<()>> {
+pub fn start(port: u16, hub: crate::hub::Hub) -> Option<tokio::sync::oneshot::Receiver<()>> {
     if !io::stderr().is_terminal()
         || !io::stdin().is_terminal()
         || std::env::var_os("TERM").as_deref() == Some("dumb".as_ref())
@@ -190,7 +191,7 @@ pub fn start(port: u16) -> Option<tokio::sync::oneshot::Receiver<()>> {
     PANEL.get_or_init(Default::default);
     let (exit, receiver) = tokio::sync::oneshot::channel();
     tokio::task::spawn_blocking(move || {
-        let result = run(&mut terminal, port, &exit);
+        let result = run(&mut terminal, port, &exit, hub);
         drop(terminal);
         drop(screen);
         match result {
@@ -210,17 +211,19 @@ fn run(
     terminal: &mut Terminal<CrosstermBackend<io::Stderr>>,
     port: u16,
     exit: &tokio::sync::oneshot::Sender<()>,
+    hub: crate::hub::Hub,
 ) -> io::Result<()> {
     let start = Instant::now();
     let mut next = start;
     let mut scroll = Scroll::default();
+    let mut confirm = false;
     while !exit.is_closed() {
         let now = Instant::now();
         if DIRTY.swap(false, Ordering::Relaxed) || now >= next {
             let state = PANEL.get().unwrap().lock().unwrap().clone();
             terminal.draw(|frame| {
                 let area = frame.area();
-                let lines = render(
+                let mut lines = render(
                     &state,
                     port,
                     start.elapsed(),
@@ -228,6 +231,13 @@ fn run(
                     area.height.into(),
                     &mut scroll,
                 );
+                if confirm {
+                    lines[0] = Line::from("Restart hub? Interrupt ALL MCP calls. Y=yes Esc=no")
+                        .yellow()
+                        .bold();
+                } else if let Some(msg) = state.restart {
+                    lines[0] = Line::from(msg).yellow();
+                }
                 frame.render_widget(Paragraph::new(lines), area);
             })?;
             next = now + Duration::from_secs(1);
@@ -236,7 +246,47 @@ fn run(
         while Instant::now() < until
             && event::poll(until.saturating_duration_since(Instant::now()))?
         {
-            if !scroll.handle(event::read()?) {
+            let input = event::read()?;
+            if let Event::Key(key) = input
+                && key.kind == KeyEventKind::Press
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                if confirm {
+                    confirm = false;
+                    DIRTY.store(true, Ordering::Relaxed);
+                    if matches!(key.code, KeyCode::Char('y' | 'Y')) {
+                        let hub = hub.clone();
+                        update(|s| s.restart = Some(" Restarting MCPHub...".into()));
+                        tokio::spawn(async move {
+                            let op = begin("hub/restart");
+                            let result = hub.restart().await;
+                            op.end(result.is_err());
+                            let msg = match result {
+                                Ok(_) => " MCPHub ready. Catalogs cleared.".into(),
+                                Err(e) => format!(" Restart failed: {e}"),
+                            };
+                            update(|s| s.restart = Some(msg.clone()));
+                            tokio::time::sleep(Duration::from_secs(6)).await;
+                            update(|s| {
+                                if s.restart.as_ref() == Some(&msg) {
+                                    s.restart = None
+                                }
+                            });
+                        });
+                    }
+                    continue;
+                }
+                if matches!(key.code, KeyCode::Char('r' | 'R'))
+                    && PANEL.get().unwrap().lock().unwrap().restart.is_none()
+                {
+                    confirm = true;
+                    DIRTY.store(true, Ordering::Relaxed);
+                    continue;
+                }
+            }
+            if !scroll.handle(input) {
                 return Ok(());
             }
         }
@@ -305,7 +355,7 @@ fn render(
             " MCPHubSTDIO ".bold().cyan(),
             " ONLINE ".green().bold(),
             format!(
-                " http://127.0.0.1:{port}/mcp   uptime {:02}:{:02}:{:02}",
+                " http://127.0.0.1:{port}/mcp   uptime {:02}:{:02}:{:02}  R: restart",
                 t / 3600,
                 t / 60 % 60,
                 t % 60

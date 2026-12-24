@@ -12,7 +12,7 @@ use windows_sys::Win32::{
     },
 };
 
-fn listener(port: u16) -> Option<u32> {
+pub(crate) fn listener(port: u16) -> Option<u32> {
     let mut bytes = 0;
     // The table is a DWORD count followed by DWORD-aligned IPv4 rows.
     unsafe {
